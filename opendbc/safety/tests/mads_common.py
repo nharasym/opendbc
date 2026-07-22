@@ -3,6 +3,7 @@ import abc
 import unittest
 from collections.abc import Callable
 
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.safety.tests.libsafety import libsafety_py
 
 
@@ -66,9 +67,67 @@ class MadsSafetyTestBase(unittest.TestCase):
         self.safety.set_mads_params(enable_mads, False, False)
         self.assertEqual(enable_mads, self.safety.get_enable_mads())
 
+        self._prep_mads_button_grant_path()
         self._rx(self._lkas_button_msg(True))
         self._rx(self._lkas_button_msg(False))
         self.assertEqual(enable_mads, self.safety.get_controls_allowed_lateral())
+
+  def _prep_mads_button_grant_path(self):
+    # brands may override (e.g. Toyota needs ACC main on and a baseline sample for the LDA button)
+    pass
+
+  # False for brands whose rx hook only latches MADS_BUTTON_PRESSED and never releases it
+  # (e.g. Subaru): without release, repeat presses cannot produce fresh rising edges
+  MADS_BUTTON_PRESS_EDGES = True
+
+  def test_mads_button_press_resets_heartbeat_mismatch_counter(self):
+    """A physical button press grants a fresh heartbeat window instead of inheriting stale mismatches"""
+    try:
+      self._lkas_button_msg(False)
+    except NotImplementedError as err:
+      raise unittest.SkipTest("Skipping test because MADS button is not supported") from err
+    if not self.MADS_BUTTON_PRESS_EDGES:
+      raise unittest.SkipTest("brand's MADS button latches without release; repeat press edges impossible")
+
+    self.safety.set_mads_params(True, False, False)
+    self._prep_mads_button_grant_path()
+    self._rx(self._lkas_button_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+    # accumulate two heartbeat mismatches (below the 3-strike revoke threshold)
+    self.safety.set_heartbeat_engaged_mads(False)
+    for _ in range(2):
+      self.safety.mads_heartbeat_check()
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+    # a fresh physical press must reset the strike counter...
+    self._rx(self._lkas_button_msg(False))
+    self._rx(self._lkas_button_msg(True))
+    for _ in range(2):
+      self.safety.mads_heartbeat_check()
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+    # ...while the revoke itself still fires after 3 consecutive mismatches
+    self.safety.mads_heartbeat_check()
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_mads_state_init_clears_stale_button_pulse(self):
+    """A MADS state re-init must clear a latched button pulse so it cannot re-grant lateral"""
+    try:
+      self._lkas_button_msg(False)
+    except NotImplementedError as err:
+      raise unittest.SkipTest("Skipping test because MADS button is not supported") from err
+
+    self.safety.set_mads_params(True, False, False)
+    self._prep_mads_button_grant_path()
+    self._rx(self._lkas_button_msg(True))  # press latched into mads_button_press
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+    # re-init with the pulse still latched: it must not survive as a fresh press
+    self.safety.set_acc_main_on(False)
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self._speed_msg(0))
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def test_enable_control_allowed_with_manual_acc_main_on_state(self):
     try:
@@ -187,6 +246,8 @@ class MadsSafetyTestBase(unittest.TestCase):
           with self.subTest("pause_lateral_on_brake", pause_lateral_on_brake=pause_lateral_on_brake):
             with self.subTest(engage_method):
               self.safety.set_mads_params(enable_mads, False, pause_lateral_on_brake)
+              if engage_method == "mads_button":
+                self._prep_mads_button_grant_path()
 
               # Brake press rising edge
               self._rx(self._user_brake_msg(True))
@@ -279,6 +340,7 @@ class MadsSafetyTestBase(unittest.TestCase):
     for enable_mads in (True, False):
       with self.subTest("enable_mads", enable_mads=enable_mads):
         self.safety.set_mads_params(enable_mads, False, False)
+        self._prep_mads_button_grant_path()
 
         self._rx(self._lkas_button_msg(True))
         self._rx(self._lkas_button_msg(False))
@@ -416,9 +478,28 @@ class MadsSafetyTestBase(unittest.TestCase):
     self._reset_safety_hooks()
     self.assertTrue(self.safety.get_enable_mads())
 
+    self._prep_mads_button_grant_path()
     self._rx(self._lkas_button_msg(True))
     self._rx(self._lkas_button_msg(False))
     self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_alt_exp_before_safety_mode_keeps_main_cruise_keep_lateral(self):
+    """MADS_MAIN_CRUISE_KEEP_LATERAL arrives with the alternative experience, before the safety mode, so it must
+    survive the mode init too: otherwise openpilot keeps steering after ACC main off while the panda revokes"""
+    for keep in (True, False):
+      with self.subTest(keep=keep):
+        self.safety.set_mads_params(True, False, False)
+        self.safety.set_mads_main_cruise_keep_lateral(keep)
+        self._reset_safety_hooks()
+
+        # the ACC main rising edge grants lateral, its falling edge revokes it unless the flag is kept
+        self.safety.set_acc_main_on(True)
+        self._rx(self._speed_msg(0))
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+        self.safety.set_acc_main_on(False)
+        self._rx(self._speed_msg(0))
+        self.assertEqual(keep, self.safety.get_controls_allowed_lateral())
+    self.safety.set_mads_main_cruise_keep_lateral(False)
 
   def test_heartbeat_engaged_mads_reset_on_match(self):
     """Test that mismatch counter resets when heartbeat matches"""
@@ -703,6 +784,14 @@ class MadsSafetyTestBase(unittest.TestCase):
     self.assertFalse(self.safety.get_enable_mads())
     self.assertFalse(self.safety.get_disengage_lateral_on_brake())
     self.assertFalse(self.safety.get_pause_lateral_on_brake())
+
+  def test_alt_exp_bit_discrimination_main_cruise_keep_lateral(self):
+    """another alternative experience bit must not read as MADS_MAIN_CRUISE_KEEP_LATERAL: ACC main off still revokes"""
+    self.safety.mads_apply_alternative_experience(1 | ALTERNATIVE_EXPERIENCE.ENABLE_MADS)
+    self.safety.tick_mads_state(False, True, False, False, False)  # ACC main rising edge grants lateral
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.safety.tick_mads_state(False, False, False, False, False)  # and its falling edge revokes it
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def _lateral_steer_msg(self) -> libsafety_py.CANPacket | None:
     from opendbc.safety.tests import common  # common imports this module
