@@ -367,6 +367,18 @@ void set_mads_params(bool enable_mads, bool disengage_lateral_on_brake, bool pau
   safety_mads_alternative_experience();
 }
 
+void set_mads_main_cruise_keep_lateral(bool keep){
+  int alt_exp = safety_setup.alternative_experience;
+  if (keep) {
+    alt_exp |= ALT_EXP_MADS_MAIN_CRUISE_KEEP_LATERAL;
+  } else {
+    alt_exp &= ~ALT_EXP_MADS_MAIN_CRUISE_KEEP_LATERAL;
+  }
+  // both copies, like set_mads_params
+  safety_alternative_experience(alt_exp);
+  safety_mads_alternative_experience();
+}
+
 void set_heartbeat_engaged_mads(bool c){
   safety_heartbeat_mads(c);
 }

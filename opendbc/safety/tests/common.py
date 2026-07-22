@@ -1580,7 +1580,8 @@ class CarSafetyTest(SafetyTest, MadsSafetyTestBase, RxChecksSafetyTestBase):
     for stale in range(self.safety.get_rx_checks_len()):
       m = cfg.rx_checks[stale].msg[0]
       lag_us = 10 * (1000000 // m.frequency) if m.ignore_frequency_check else 1000000
-      for age, allowed in ((lag_us, True), (lag_us + 1, False)):
+      # sunnypilot: a liveness-exempt check (ignore_lag_check) never lags
+      for age, allowed in ((lag_us, True), (lag_us + 1, bool(m.ignore_lag_check))):
         with self.subTest(stale=stale, age=age):
           self._reset_safety_hooks()
           self.safety.set_timer(2 * lag_us)
