@@ -288,8 +288,11 @@ static void tick_copy(void) {
       // 10 missed messages, over 1s since flagged checks are below 10Hz (see TestSafetyConfigs)
       lag_threshold = 10U * (1000000U / msg_check->frequency);
     }
-    status->lagging = elapsed_time > lag_threshold;
-    if (status->lagging || !is_msg_valid(i)) {
+    // sunnypilot: liveness-exempt checks (event-ish messages) never lag, and having simply
+    // never been received does not make them invalid either
+    status->lagging = !msg_check->ignore_lag_check && (elapsed_time > lag_threshold);
+    const bool never_seen_exempt = msg_check->ignore_lag_check && !status->msg_seen;
+    if (status->lagging || (!never_seen_exempt && !is_msg_valid(i))) {
       rx_checks_invalid = true;
       exit_controls();
       mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
@@ -383,6 +386,7 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
   const bool mads_enabled = safety.m_mads_state.system_enabled;
   const bool mads_disengage_lateral_on_brake = safety.m_mads_state.disengage_lateral_on_brake;
   const bool mads_pause_lateral_on_brake = safety.m_mads_state.pause_lateral_on_brake;
+  const bool mads_main_cruise_keep_lateral = safety.m_mads_state.main_cruise_keep_lateral;
 
   // reset state set by safety mode
   safety = (SafetyState){
@@ -393,6 +397,8 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
   };
 
   mads_set_system_state(mads_enabled, mads_disengage_lateral_on_brake, mads_pause_lateral_on_brake);
+  // mads_set_system_state re-inits the MADS state, which clears this flag, so it is applied after
+  safety.m_mads_state.main_cruise_keep_lateral = mads_main_cruise_keep_lateral;
 
   safety_setup.enable_gas_interceptor = false;
 

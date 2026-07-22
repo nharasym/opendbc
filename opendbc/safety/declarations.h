@@ -193,6 +193,7 @@ typedef struct {
   const unsigned int max_counter : 8; // maximum value of the counter, nonzero exactly when the counter is checked
   const bool ignore_quality_flag : 1; // true if quality flag check is skipped
   const bool ignore_frequency_check : 1; // true if the 10Hz minimum is skipped, lag threshold scales with frequency
+  const bool ignore_lag_check : 1;    // sunnypilot: true if runtime liveness (lagging) enforcement is skipped
 } CanMsgCheck;
 
 // dynamic state of an RX check, reset on safety mode init
@@ -355,6 +356,11 @@ typedef struct {
 
   // sunnypilot
   int gas_interceptor_prev;
+
+  // Toyota MADS LDA/LKAS button decode, see modes/toyota.h
+  uint32_t toyota_last_lda_transition_ts;  // micro-s, last LDA_ON_MESSAGE change
+  uint8_t toyota_last_lda_on_message;      // last LKAS_HUD.LDA_ON_MESSAGE, 0xFF until the first sample after init
+  bool toyota_lda_button_pulse;            // true while the current MADS_BUTTON_PRESSED pulse was set by the LDA decode
 
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
