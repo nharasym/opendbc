@@ -16,6 +16,9 @@ class ToyotaFlagsSP(IntFlag):
   STOP_AND_GO_HACK = 16
   TSS2_SMOOTH = 32
   ENHANCED_BSM = 64
+  # HL-FEAT(stock-hud-lat-off): a high bit, far from upstream's next ones (flags is UInt32). It sat on 32, then on 64:
+  # upstream took 32 for TSS2_SMOOTH (#440) and 64 for ENHANCED_BSM (#502).
+  STOCK_HUD_LAT_OFF = 2 ** 23
 
 
 # kiBP, kiV for the PCM accel PID with TSS2_SMOOTH
