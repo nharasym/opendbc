@@ -358,9 +358,8 @@ typedef struct {
   int gas_interceptor_prev;
 
   // Toyota MADS LDA/LKAS button decode, see modes/toyota.h
-  uint32_t toyota_last_lda_transition_ts;  // micro-s, last LDA_ON_MESSAGE change
-  uint8_t toyota_last_lda_on_message;      // last LKAS_HUD.LDA_ON_MESSAGE, 0xFF until the first sample after init
-  bool toyota_lda_button_pulse;            // true while the current MADS_BUTTON_PRESSED pulse was set by the LDA decode
+  uint8_t toyota_last_lkas_status;  // last LKAS_HUD.LKAS_STATUS, 0xFF until the first sample after init
+  bool toyota_lda_button_pulse;     // true while the current MADS_BUTTON_PRESSED pulse was set by the LDA decode
 
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
