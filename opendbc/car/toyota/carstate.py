@@ -201,7 +201,7 @@ class CarState(CarStateBase, CarStateExt):
       # lkas button is wired to the camera: a press is an edge of the camera's own LKAS_STATUS
       # between 0 and nonzero (see the note at the top). The on-edge must carry the LDA_ON_MESSAGE
       # pulse (a boot-time 0 -> 1 does not); the off-edge must come from standby (1 -> 0), because
-      # 2 -> 0 is the camera cancelling its own active state. The panda applies the identical rule
+      # 2 -> 0 is the camera canceling its own active state. The panda applies the identical rule
       # (toyota.h) -- the two layers must stay in lockstep or the permission layers desync.
       prev_lkas_status = self.lkas_status
       self.lkas_status = int(cp_cam.vl["LKAS_HUD"]["LKAS_STATUS"])
