@@ -2,7 +2,7 @@
 brake-clear gate that together decide when the fault-based CANCEL_REQ may be transmitted.
 
 CANCEL_REQ forces the PCM to disengage by making it register a fault (audible chime), so
-it must never be sent while the PCM is already cancelling itself due to a driver brake
+it must never be sent while the PCM is already canceling itself due to a driver brake
 press — including the up-to-~1.5s window after the pedal is released in which a hybrid
 PCM can still be holding CRUISE_ACTIVE through its brake-blending logic.
 """
