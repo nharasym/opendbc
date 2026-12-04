@@ -213,7 +213,7 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     self.assertTrue(self.safety.get_controls_allowed_lateral())   # the earlier grant stands
     self._rx(self._speed_msg(0))
     self._lda_reset_grant()
-    self._rx(self._lkas_hud_msg(1, 1))                 # the driver's next press from the cancelled state counts
+    self._rx(self._lkas_hud_msg(1, 1))                 # the driver's next press from the canceled state counts
     self.assertEqual(1, self.safety.get_mads_button_press())
     self.assertTrue(self.safety.get_controls_allowed_lateral())
 
