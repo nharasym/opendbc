@@ -13,7 +13,7 @@ from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
 
 class _RecordingPacker:
   def __init__(self):
-    self.values = None
+    self.values: dict = {}
     self.name = None
 
   def make_can_msg(self, name, bus, values):
@@ -135,7 +135,7 @@ class TestLkaOnButNotSteering(unittest.TestCase):
     assert (v["LEFT_LINE"], v["RIGHT_LINE"], v["LKAS_STATUS"], v["BARRIERS"]) == (1, 1, 2, 1)
 
   def test_lat_enabled_none_means_same_as_enabled(self):
-    # other call sites that never pass lat_enabled keep the two-state behaviour
+    # other call sites that never pass lat_enabled keep the two-state behavior
     assert _hud(enabled=False, flag=True)["LKAS_STATUS"] == 0
     assert _hud(enabled=True, flag=True)["LKAS_STATUS"] == 2
 
