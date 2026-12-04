@@ -6,7 +6,7 @@ self-cancels 2 -> 0 without a press. This pins the carstate rule; the panda appl
 """
 import unittest
 
-from opendbc.car import structs
+from opendbc.car import Bus, structs
 from opendbc.car.toyota.carstate import LKAS_STATUS_ACTIVE
 from opendbc.car.toyota.values import DBC, CAR
 from opendbc.can import CANPacker
@@ -25,7 +25,7 @@ class _Harness:
     CP = CI.get_params(name, fp, [], alpha_long=False, is_release=False, docs=False)
     CP_SP = CI.get_params_sp(CP, name, fp, [], alpha_long=False, is_release_sp=False, docs=False)
     self.ci = CI(CP, CP_SP)
-    self.packer = CANPacker(DBC[CAR.TOYOTA_HIGHLANDER_TSS2]["pt"])
+    self.packer = CANPacker(DBC[CAR.TOYOTA_HIGHLANDER_TSS2][Bus.pt])
     self.t = 0
 
   def hud(self, status, pulse, dt_s=1.0):
