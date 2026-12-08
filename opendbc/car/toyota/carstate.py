@@ -238,10 +238,6 @@ class CarState(CarStateBase, CarStateExt):
       ("BLINKERS_STATE", float('nan')),
     ]
     CarStateExt.get_parser(CP, CP_SP, pt_messages)
-    # HL-FEAT(brake-hold): 0x361 (CLUTCH) carries RES; liveness-exempt like the panda's check, so a missing 0x361 only
-    # costs the RES hand-back and never invalidates CAN
-    if CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES:
-      pt_messages.append(("CLUTCH", float('nan')))
 
     cam_messages = [
       ("RSA1", 0),
