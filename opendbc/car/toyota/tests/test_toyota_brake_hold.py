@@ -2,8 +2,10 @@
 
 The car controller keeps back the CANCEL_REQ (and so TWO_BEEPS) only while armed, i.e. after the driver's own brake press
 ended openpilot at a standstill with PCM cruise on, and only while the PCM holds in state 7, plus BRAKE_HOLD_GRACE_FRAMES
-after an exit that met the hand-back rule. Everything else keeps today's cancel.
+after an exit that met the hand-back rule (its grant up to BRAKE_HOLD_GRANT_WAIT_FRAMES late), and in every case only
+while selfdrived's CarControlSP.brakeHoldReady is set. Everything else keeps today's cancel.
 """
+import math
 import unittest
 
 from opendbc.car import structs
@@ -11,6 +13,7 @@ from opendbc.car.car_helpers import interfaces
 from opendbc.car.toyota.carcontroller import BRAKE_CLEAR_MIN_FRAMES, BRAKE_HOLD_GRACE_FRAMES, CRUISE_CANCEL_DELAY_FRAMES
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.sunnypilot.car.interfaces import _initialize_toyota_brake_hold, setup_interfaces
+from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES, RES_PCM_FRAMES, res_hand_back_supported
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 ACC_CONTROL_ADDR = 0x343  # CANCEL_REQ = data[3] & 0x01
@@ -42,6 +45,12 @@ class TestBrakeHoldFlags(unittest.TestCase):
       self.assertTrue(0 < b < 0x8000 and b & (b - 1) == 0, hex(b))
     self.assertEqual(0x4000, ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD)
     self.assertEqual(0x2000, ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES)
+
+  def test_grant_wait_covers_the_pending_window(self):
+    # the panda's latest RES grant: RES_PCM_FRAMES PCM_CRUISE frames (<= 33 ms each) after the exit, in 10 ms updates
+    self.assertGreaterEqual(BRAKE_HOLD_GRANT_WAIT_FRAMES, math.ceil(RES_PCM_FRAMES * 33 / 10) + 1)
+    # and the wait never delays today's cancel, which counts from the exit
+    self.assertLessEqual(BRAKE_HOLD_GRANT_WAIT_FRAMES, CRUISE_CANCEL_DELAY_FRAMES)
 
   def test_flags_sp_bits(self):
     self.assertEqual(2 ** 20, ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD.value)
@@ -92,6 +101,18 @@ class TestBrakeHoldCarStart(unittest.TestCase):
     self.assertTrue(CI.CP.safetyConfigs[0].safetyParam & ToyotaSafetyFlags.LTA)
     self.assertTrue(CI.CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD)
     self.assertFalse(CI.CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES)
+    self.assertFalse(res_hand_back_supported(CI.CP))
+
+  def test_res_hand_back_supported(self):
+    # the helper openpilot's hold cue reads (on the capnp CarParams there) says what the car start decided
+    CI = build_interface(params=self.ON)
+    self.assertTrue(res_hand_back_supported(CI.CP))
+    for flag in (ToyotaSafetyFlags.LTA, ToyotaSafetyFlags.ALT_BRAKE):
+      CI.CP.safetyConfigs[0].safetyParam = 73 | flag.value
+      self.assertFalse(res_hand_back_supported(CI.CP))
+    CI.CP.safetyConfigs[0].safetyParam = 73
+    CI.CP.flags |= ToyotaFlags.UNSUPPORTED_DSU.value
+    self.assertFalse(res_hand_back_supported(CI.CP))
 
 
 class TestBrakeHoldCancel(unittest.TestCase):
@@ -107,14 +128,18 @@ class TestBrakeHoldCancel(unittest.TestCase):
     out.cruiseState.enabled = True
     self.CI.CS.pcm_acc_status = 8
     self.enabled = True
+    self.ready = True  # selfdrived's hand-back agrees unless a test says otherwise
 
-  def _step(self, pcm=None, brake=None, grant=False, enabled=None, **out):
+  def _step(self, pcm=None, brake=None, grant=False, enabled=None, ready=None, **out):
     if pcm is not None:
       self.CI.CS.pcm_acc_status = pcm
     if brake is not None:
       self.CI.CS.out.brakePressed = brake
     if enabled is not None:
       self.enabled = enabled
+    if ready is not None:
+      self.ready = ready
+    self.CC_SP.brakeHoldReady = self.ready
     for k, v in out.items():
       setattr(self.CI.CS.out, k, v)
     self.CI.CS.brake_hold_grant = grant
@@ -163,9 +188,80 @@ class TestBrakeHoldCancel(unittest.TestCase):
     self._brake_into_hold()
     self._run(BRAKE_CLEAR_MIN_FRAMES + 10, pcm=7)
     fired = self._run(100, pcm=8)  # left the hold, rule not met (e.g. no grant on this panda)
-    first = fired.index(True)
-    self.assertGreaterEqual(first, CRUISE_CANCEL_DELAY_FRAMES)
-    self.assertLessEqual(first, CRUISE_CANCEL_DELAY_FRAMES + 3)
+    # the first CANCEL_REQ on the same frame as today's: the debounce counts from the exit (r73: from the cancel request)
+    self.assertEqual(CRUISE_CANCEL_DELAY_FRAMES, fired.index(True))
+    self.assertFalse(self.CI.CC.brake_hold_armed)
+
+  # *** REVIEW FIXES item 1: the late grant (RES pending path) ***
+
+  def _sit_in_hold(self):
+    self._brake_into_hold()
+    self._run(BRAKE_CLEAR_MIN_FRAMES + 10, pcm=7)  # the driver sits in the hold, foot off the brake for > 1.5 s
+
+  def test_late_grant_no_cancel_before_openpilot_is_back(self):
+    # the grant lands on a 0x361 sample after the exit frame (3 of 4 logged RES exits: 1-2 updates late), at most
+    # BRAKE_HOLD_GRANT_WAIT_FRAMES late; openpilot is back ~0.4 s after it (fresh pandaStates, selfdrived, controlsd)
+    for lag in (0, 1, 2, 13, BRAKE_HOLD_GRANT_WAIT_FRAMES):
+      with self.subTest(lag=lag):
+        self.setUp()
+        self._sit_in_hold()
+        fired = self._run(lag, pcm=11)
+        fired += self._run(1, pcm=11 if lag < 2 else 8, grant=True)
+        fired += self._run(40, pcm=8)
+        fired += self._run(300, pcm=8, enabled=True)
+        self.assertFalse(any(fired), f"CANCEL_REQ or beeps with the grant {lag} updates late")
+
+  def test_grant_after_the_wait_is_ignored(self):
+    self._sit_in_hold()
+    fired = self._run(BRAKE_HOLD_GRANT_WAIT_FRAMES + 1, pcm=8)
+    self.assertFalse(self.CI.CC.brake_hold_armed)
+    fired += self._run(1, pcm=8, grant=True) + self._run(50, pcm=8)
+    self.assertEqual(CRUISE_CANCEL_DELAY_FRAMES, fired.index(True))
+
+  def test_exit_and_return_to_hold_without_grant(self):
+    # 7 -> 11 -> 7 (0 of 25 logged holds): the exit stands, today's cancel counts from it
+    self._sit_in_hold()
+    fired = self._run(2, pcm=11) + self._run(100, pcm=7)
+    self.assertEqual(CRUISE_CANCEL_DELAY_FRAMES, fired.index(True))
+    self.assertFalse(self.CI.CC.brake_hold_armed)
+
+  # *** REVIEW FIXES item 2: selfdrived's CarControlSP.brakeHoldReady ***
+
+  def test_ready_drop_mid_hold_cancels_as_today(self):
+    # selfdrived stood down during the hold (a one-frame commIssue, DisengageOnAccelerator switched on, ...)
+    self._sit_in_hold()
+    self.assertFalse(any(self._run(500, pcm=7)))
+    fired = self._run(100, pcm=7, ready=False)
+    self.assertEqual(CRUISE_CANCEL_DELAY_FRAMES, fired.index(True))
+
+  def test_no_entry_at_the_grant_has_no_grace(self):
+    # selfdrived drops ready on seeing the grant with a NO_ENTRY present; the car controller sees that ~3 frames late
+    self._sit_in_hold()
+    fired = self._run(1, pcm=11, grant=True) + self._run(3, pcm=8) + self._run(100, pcm=8, ready=False)
+    self.assertEqual(1 + 3 + CRUISE_CANCEL_DELAY_FRAMES, fired.index(True))
+
+  def test_ready_drop_ends_the_grace(self):
+    self._sit_in_hold()
+    fired = self._run(1, pcm=11, grant=True) + self._run(30, pcm=8) + self._run(1, pcm=8, ready=False)
+    fired += self._run(100, pcm=8, ready=True)  # a ready coming back later does not revive the grace
+    self.assertEqual(1 + 30 + CRUISE_CANCEL_DELAY_FRAMES, fired.index(True))
+
+  # *** REVIEW FIXES item 3: a brake re-press during the hold ***
+
+  def test_brake_repress_mid_hold_then_hand_back(self):
+    # what the Press Brake prompt asks for; CRUISE_STATE stayed 7 through all 3 logged re-presses
+    for path in ("accelerator", "res"):
+      with self.subTest(path=path):
+        self.setUp()
+        self._sit_in_hold()
+        fired = self._run(100, pcm=7, brake=True) + self._run(BRAKE_CLEAR_MIN_FRAMES + 10, pcm=7, brake=False)
+        self.assertTrue(self.CI.CC.brake_hold_armed)
+        if path == "accelerator":
+          fired += self._run(1, pcm=11, gasPressed=True, grant=True)
+        else:
+          fired += self._run(2, pcm=11) + self._run(1, pcm=8, grant=True)
+        fired += self._run(40, pcm=8) + self._run(300, pcm=8, enabled=True, gasPressed=False)
+        self.assertFalse(any(fired))
 
   def test_not_armed_without_a_brake_disengagement(self):
     # openpilot ended some other way during a hold (fault, door): today's cancel, no suppression
@@ -173,6 +269,16 @@ class TestBrakeHoldCancel(unittest.TestCase):
     self._step(enabled=False, pcm=7)
     fired = self._run(BRAKE_CLEAR_MIN_FRAMES + 50, pcm=7)
     self.assertTrue(any(fired))
+
+  def test_brake_press_while_already_off_does_not_arm(self):
+    # openpilot ended some other way, then the driver brakes in the hold: not the driver's own disengagement, even with a
+    # (hypothetically stale) ready from selfdrived
+    self._run(5)
+    self._step(enabled=False, pcm=7)
+    self._run(20, pcm=7)
+    self._step(brake=True)
+    self.assertFalse(self.CI.CC.brake_hold_armed)
+    self.assertTrue(any(self._run(BRAKE_CLEAR_MIN_FRAMES + 50, pcm=7, brake=False)))
 
   def test_not_armed_when_moving(self):
     self._run(5, standstill=False)
@@ -219,6 +325,7 @@ class TestBrakeHoldFlagOffIdentical(unittest.TestCase):
     t = TestBrakeHoldCancel()
     t.CI = build_interface(flags_sp=flags_sp)
     t.CC_SP = structs.CarControlSP()
+    t.ready = False  # as no carControlSP at all
     t.now = 0
     t.CI.update([])
     t.CI.CS.out.gearShifter = GearShifter.drive
@@ -247,6 +354,10 @@ class TestBrakeHoldFlagOffIdentical(unittest.TestCase):
 
   def test_flag_off_matches_unarmed(self):
     self.assertEqual(self._trace(0, arm=False), self._trace(HOLD_FLAGS, arm=False))
+
+  def test_armed_but_never_ready_matches_flag_off(self):
+    # no carControlSP, or selfdrived never armed: the car controller's own arming alone changes nothing on the wire
+    self.assertEqual(self._trace(0, arm=True), self._trace(HOLD_FLAGS, arm=True))
 
   def test_flag_off_brake_into_hold_cancels_as_today(self):
     # same driver actions as the armed case: with the flag off the cancel and beeps go out ~1.7 s after the release
