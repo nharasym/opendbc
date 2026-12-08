@@ -361,6 +361,12 @@ typedef struct {
   uint8_t toyota_last_lkas_status;  // last LKAS_HUD.LKAS_STATUS, 0xFF until the first sample after init
   bool toyota_lda_button_pulse;     // true while the current MADS_BUTTON_PRESSED pulse was set by the LDA decode
 
+  // HL-FEAT(brake-hold): Toyota standstill-hold hand-back, see modes/toyota.h
+  bool toyota_pcm_hold_prev;         // previous PCM_CRUISE frame was CRUISE_ACTIVE with CRUISE_STATE 7
+  bool toyota_res_prev;              // previous 0x361 RES sample, true after init so the first sample is only a baseline
+  uint8_t toyota_res_edge_age;       // 0x361 samples since the last brake-free RES rising edge, saturating
+  uint8_t toyota_hold_exit_pending;  // 0x361 samples left in which a RES edge can still claim a brake-free hold exit
+
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
   MADSState m_mads_state;
@@ -412,6 +418,8 @@ typedef struct {
   bool toyota_stock_longitudinal;
   bool toyota_lta;
   int toyota_dbc_eps_torque_factor;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
+  bool toyota_brake_hold;             // HL-FEAT(brake-hold): accelerator hand-back from the PCM standstill hold
+  bool toyota_brake_hold_res;         // HL-FEAT(brake-hold): RES hand-back as well
 
   bool volkswagen_longitudinal;
   bool volkswagen_meb_alt_crc;

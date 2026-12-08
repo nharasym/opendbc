@@ -51,6 +51,14 @@ CRUISE_CANCEL_DELAY_FRAMES = 20
 # so a force-cancel is only allowed after this much brake-free time
 BRAKE_CLEAR_MIN_FRAMES = 150
 
+# HL-FEAT(brake-hold): after a granted exit from the PCM's standstill hold, keep the cancel back this long so selfdrived's
+# 0.5 s re-engage window can never lose the race to the cancel debounce. If openpilot does not come back, the cancel
+# follows CRUISE_CANCEL_DELAY_FRAMES later (~0.8 s after the exit), as it always has.
+BRAKE_HOLD_GRACE_FRAMES = 60
+PCM_STANDSTILL_HOLD = 7
+# arming must see the PCM enter its hold this soon after the brake press (8 -> 11 -> 7 is logged at 30-60 ms)
+BRAKE_HOLD_ENTRY_FRAMES = 100
+
 
 def get_long_tune(CP, params, CP_SP):
   if CP.flags & ToyotaFlags.TSS2:
@@ -89,6 +97,16 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     # start clear: no recent brake at init, so openpilot-initiated cancels are not gated at boot
     self.brake_clear_frames = BRAKE_CLEAR_MIN_FRAMES + 1
 
+    # HL-FEAT(brake-hold): see update_brake_hold
+    self.brake_hold = bool(self.CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD)
+    self.brake_hold_armed = False
+    self.brake_hold_entry_frames = 0
+    self.brake_hold_seen = False
+    self.brake_hold_off_seen = False
+    self.brake_hold_grace_frames = 0
+    self.brake_pressed_prev = False
+    self.cc_enabled_prev = False
+
     # *** start long control state ***
     self.long_pid = get_long_tune(self.CP, self.params, self.CP_SP)
     self.aego = FirstOrderFilter(0.0, 0.25, DT_CTRL * 3)
@@ -106,6 +124,42 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.secoc_acc_message_counter = 0
     self.secoc_prev_reset_counter = 0
 
+  def update_brake_hold(self, CC, CS) -> bool:
+    """HL-FEAT(brake-hold): True while the CANCEL_REQ must be held back. Armed only when the driver's own brake press ended
+    openpilot at a standstill with PCM cruise on (the case the hand-back is for); then no cancel while the PCM holds in
+    state 7, and none for BRAKE_HOLD_GRACE_FRAMES after an exit that meets the hand-back rule. Every other case, including
+    any exit from the hold that does not meet the rule and every disengagement for another reason, keeps the cancel."""
+    out = CS.out
+    cruise_on = out.cruiseState.enabled
+    pcm_hold = cruise_on and CS.pcm_acc_status == PCM_STANDSTILL_HOLD
+    brake_edge = out.brakePressed and not self.brake_pressed_prev
+    self.brake_pressed_prev = out.brakePressed
+
+    if brake_edge and out.standstill and cruise_on and (CC.enabled or self.cc_enabled_prev):
+      self.brake_hold_armed = True
+      self.brake_hold_entry_frames = 0
+      self.brake_hold_seen = False
+      self.brake_hold_off_seen = False
+    self.cc_enabled_prev = CC.enabled
+
+    if self.brake_hold_armed:
+      self.brake_hold_entry_frames += 1
+      self.brake_hold_seen = self.brake_hold_seen or pcm_hold
+      self.brake_hold_off_seen = self.brake_hold_off_seen or not CC.enabled
+      if CS.brake_hold_grant and self.brake_hold_seen:
+        self.brake_hold_grace_frames = BRAKE_HOLD_GRACE_FRAMES
+        self.brake_hold_armed = False
+      elif (not cruise_on or out.doorOpen or out.seatbeltUnlatched or out.parkingBrake or
+            out.gearShifter not in HUD_DRIVABLE_GEARS or
+            (self.brake_hold_off_seen and CC.enabled) or  # back on some other way (SET): its next disengage cancels
+            (self.brake_hold_seen and not pcm_hold) or  # left the hold without the rule: today's cancel
+            (not self.brake_hold_seen and self.brake_hold_entry_frames > BRAKE_HOLD_ENTRY_FRAMES)):
+        self.brake_hold_armed = False
+
+    keep = (self.brake_hold_armed and pcm_hold) or self.brake_hold_grace_frames > 0
+    self.brake_hold_grace_frames = max(self.brake_hold_grace_frames - 1, 0)
+    return keep
+
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
     stopping = actuators.longControlState == LongCtrlState.stopping
@@ -116,8 +170,9 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     # The delay below covers short non-brake transients (stalk presses assert cancel for 1-3
     # frames). This path only silences the chime; it has no bearing on lateral behavior.
     self.brake_clear_frames = 0 if CS.out.brakePressed else min(self.brake_clear_frames + 1, BRAKE_CLEAR_MIN_FRAMES + 1)
-    pcm_cancel_cmd = self.cancel_after_delay(CC.cruiseControl.cancel and self.brake_clear_frames > BRAKE_CLEAR_MIN_FRAMES,
-                                             CRUISE_CANCEL_DELAY_FRAMES)
+    brake_hold_keep = self.update_brake_hold(CC, CS) if self.brake_hold else False  # HL-FEAT(brake-hold)
+    pcm_cancel_cmd = self.cancel_after_delay(CC.cruiseControl.cancel and self.brake_clear_frames > BRAKE_CLEAR_MIN_FRAMES
+                                             and not brake_hold_keep, CRUISE_CANCEL_DELAY_FRAMES)
     lat_active = CC.latActive and abs(CS.out.steeringTorque) < MAX_USER_TORQUE
 
     if len(CC.orientationNED) == 3:
