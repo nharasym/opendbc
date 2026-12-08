@@ -12,7 +12,8 @@ GRANT, on the exit frame or on a RES sample shortly after it:
   - the brake is up (latest BRAKE_MODULE),
   - and either GAS_RELEASED=0 in that same frame (accelerator), or, with the RES path on, a brake-free RES rising edge
     in one of the last RES_PRE_SAMPLES 0x361 samples before the exit frame or in one of the first RES_POST_SAMPLES
-    samples after it (a pending exit, canceled by a brake press, cruise off or a return to the hold).
+    samples after it (a pending exit, canceled by a brake press, cruise off or a return to the hold). Both RES windows
+    also close after RES_PCM_FRAMES PCM_CRUISE frames, so a 0x361 stall cannot hold one open.
 The PCM's own checksummed exit is always required, so a RES bit (0x361 has no checksum or counter) can never grant on
 its own, a RES press with the brake held never counts, and nothing grants while the brake is pressed.
 
@@ -28,7 +29,11 @@ PCM_STANDSTILL_HOLD = 7
 # for 0x361's sampling phase. No accelerator or cruise-off exit had a RES sample within 300 ms.
 RES_PRE_SAMPLES = 2
 RES_POST_SAMPLES = 2
-RES_AGE_MAX = 255  # saturating sample counter, uint8 in the panda
+# and by time: 0x361 is exempt from the liveness check, so a stall would freeze a sample-counted window. Five PCM_CRUISE
+# frames (33 Hz, 30.2 ms median over the corpus) = ~150 ms: every logged RES sample sits within one frame of its exit,
+# and two 0x361 samples (<= 129 ms) always fit
+RES_PCM_FRAMES = 5
+RES_AGE_MAX = 255  # saturating counters, uint8 in the panda
 
 # carstate publishes CarStateSP.brakeHoldExitGrant for this many 10 ms updates after a grant (withdrawn by any brake press):
 # selfdrived reads carStateSP through a conflating SubMaster that can drop a one-update pulse. The car controller uses the
@@ -49,7 +54,9 @@ class BrakeHoldExitRule:
     self.hold_prev = False
     self.res_prev = True
     self.res_edge_age = RES_AGE_MAX
+    self.res_edge_pcm_age = RES_AGE_MAX
     self.exit_pending = 0
+    self.exit_pcm_left = 0
     self.brake_pressed = False
 
   def brake(self, pressed: bool) -> None:
@@ -62,15 +69,18 @@ class BrakeHoldExitRule:
     """PCM_CRUISE: CRUISE_ACTIVE, CRUISE_STATE and gas_pressed = (GAS_RELEASED == 0)."""
     hold = bool(cruise_active) and cruise_state == PCM_STANDSTILL_HOLD
     hold_exit = self.hold_prev and bool(cruise_active) and cruise_state != PCM_STANDSTILL_HOLD
-    if not cruise_active or hold:
+    self.exit_pcm_left = max(self.exit_pcm_left - 1, 0)
+    if not cruise_active or hold or self.exit_pcm_left == 0:
       self.exit_pending = 0
 
     brake_free_exit = hold_exit and not self.brake_pressed
-    res_recent = self.res_enabled and self.res_edge_age < RES_PRE_SAMPLES
+    res_recent = self.res_enabled and self.res_edge_age < RES_PRE_SAMPLES and self.res_edge_pcm_age < RES_PCM_FRAMES
     grant = brake_free_exit and (bool(gas_pressed) or res_recent)
     if brake_free_exit and not gas_pressed and not res_recent and self.res_enabled:
       self.exit_pending = RES_POST_SAMPLES
+      self.exit_pcm_left = RES_PCM_FRAMES
 
+    self.res_edge_pcm_age = min(self.res_edge_pcm_age + 1, RES_AGE_MAX)
     self.hold_prev = hold
     return grant
 
@@ -80,6 +90,8 @@ class BrakeHoldExitRule:
       return False
     res_edge = bool(res) and not self.res_prev and not self.brake_pressed
     self.res_edge_age = 0 if res_edge else min(self.res_edge_age + 1, RES_AGE_MAX)
+    if res_edge:
+      self.res_edge_pcm_age = 0
     self.res_prev = bool(res)
 
     grant = self.exit_pending > 0 and res_edge and not self.brake_pressed
