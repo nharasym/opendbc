@@ -27,7 +27,7 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
-from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
+from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 
 class LatControlInputs(NamedTuple):
@@ -203,3 +203,28 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
     # params_keys.h; the dict default stays 0 so opendbc's own tests see upstream behavior.
     if int(params_dict.get("ToyotaStockHudLatOff", 0)) == 1:
       CP_SP.flags |= ToyotaFlagsSP.STOCK_HUD_LAT_OFF.value
+
+    _initialize_toyota_brake_hold(CP, CP_SP, params_dict)
+
+
+def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  """HL-FEAT(brake-hold): ToyotaStandstillBrakeHold, latched here at car start for the car controller, carstate,
+  selfdrived and (through safetyParam) the panda, so every layer agrees for the whole drive. Only where it was measured
+  and designed: openpilot longitudinal on a TSS2 hybrid, no SecOC, no gas interceptor, DisengageOnAccelerator off.
+  The RES path also needs the panda's plain torque RX set (0x226 brake, PCM_CRUISE_2): no LTA, alt brake or DSU-less car."""
+  if int(params_dict.get("ToyotaStandstillBrakeHold", 0)) != 1:
+    return
+  if int(params_dict.get("DisengageOnAccelerator", 0)) == 1:
+    return
+  if not (CP.openpilotLongitudinalControl and CP.flags & ToyotaFlags.TSS2 and CP.flags & ToyotaFlags.HYBRID):
+    return
+  if CP.flags & ToyotaFlags.SECOC or CP_SP.enableGasInterceptor:
+    return
+
+  CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD.value
+  CP_SP.safetyParam |= ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD
+
+  safety_param = CP.safetyConfigs[0].safetyParam
+  if not (safety_param & (ToyotaSafetyFlags.LTA | ToyotaSafetyFlags.ALT_BRAKE) or CP.flags & ToyotaFlags.UNSUPPORTED_DSU):
+    CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES.value
+    CP_SP.safetyParam |= ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES

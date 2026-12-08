@@ -673,5 +673,370 @@ class TestToyotaSecOcSafety(TestToyotaSecOcSafetyBase):
         should_tx = np.isclose(accel, self.INACTIVE_ACCEL, atol=0.0001)
         self.assertEqual(should_tx, self._tx(self._accel_msg_343(accel)))
         self.assertEqual(should_tx, self._tx(self._accel_msg_343(accel, cancel_req=1)))
+# HL-FEAT(brake-hold): hand-back from the PCM's standstill hold, see opendbc/sunnypilot/car/toyota/brake_hold.py
+BRAKE_HOLD = ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD
+BRAKE_HOLD_RES = ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES
+
+
+class ToyotaBrakeHoldTestBase(TestToyotaSafetyBase):
+  """Rule tests. Each condition of the grant has a test that differs from a granting sequence in that condition alone
+  (mutation.py has no &&/|| mutator, so these negative tests are what shows each condition is needed)."""
+
+  RES_PATH = True
+
+  def _pcm_cruise_msg(self, active: bool, state: int, gas: bool = False):
+    return self.packer.make_can_msg_safety("PCM_CRUISE", 0, {"CRUISE_ACTIVE": active, "CRUISE_STATE": state, "GAS_RELEASED": not gas})
+
+  def _res_msg(self, res: bool):
+    return self.packer.make_can_msg_safety("CLUTCH", 0, {"RES_BTN": res})
+
+  def _state(self):
+    return self.safety.safety_a.state
+
+  def _enter_hold(self, release_brake=True):
+    """openpilot engaged at an openpilot-held stop (PCM 8), the driver brakes: openpilot off, PCM 8 -> 11 -> 7."""
+    self._rx(self._speed_msg(0))
+    self._rx(self._res_msg(False))  # 0x361 baseline
+    self._rx(self._pcm_cruise_msg(True, 8))
+    self.assertTrue(self.safety.get_controls_allowed())  # cruise rising edge
+    self._rx(self._user_brake_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())  # the brake always revokes
+    self._rx(self._pcm_cruise_msg(True, 11))
+    self._rx(self._pcm_cruise_msg(True, 7))
+    for _ in range(3):
+      self._rx(self._pcm_cruise_msg(True, 7))
+      self._rx(self._res_msg(False))
+    if release_brake:
+      self._rx(self._user_brake_msg(False))
+      self._rx(self._pcm_cruise_msg(True, 7))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_grant_on_accelerator_exit(self):
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(True, 11, gas=True))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_grant_exit_straight_to_8(self):
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(True, 8, gas=True))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_no_grant_without_driver_input(self):
+    # a PCM that leaves its hold by itself (never logged) never grants, on the exit frame or after it
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(True, 11))
+    self.assertFalse(self.safety.get_controls_allowed())
+    for _ in range(4):
+      self._rx(self._res_msg(False))
+      self._rx(self._pcm_cruise_msg(True, 8))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_no_grant_with_brake_held(self):
+    self._enter_hold(release_brake=False)
+    self._rx(self._pcm_cruise_msg(True, 11, gas=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_no_grant_on_brake_release_alone(self):
+    self._enter_hold(release_brake=False)
+    self._rx(self._user_brake_msg(False))
+    self._rx(self._pcm_cruise_msg(True, 7))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_no_grant_on_hold_entry(self):
+    # 8 -> 11 -> 7 with the accelerator bit set at every step: entering the hold is never an exit
+    self._rx(self._pcm_cruise_msg(True, 8))
+    self.safety.set_controls_allowed(False)
+    for state in (11, 7, 7):
+      self._rx(self._pcm_cruise_msg(True, state, gas=True))
+      self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_no_grant_on_cruise_off_exit(self):
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(False, 0, gas=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._pcm_cruise_msg(False, 8, gas=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_no_grant_on_hold_frame(self):
+    # the accelerator bit inside the hold (never logged: 0 of 7,600 hold frames) is not an exit
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(True, 7, gas=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_no_grant_after_braked_exit_frame(self):
+    # 7 -> 11 with the brake down, then 11 -> 8 with it up: only the exit frame itself can grant
+    self._enter_hold(release_brake=False)
+    self._rx(self._pcm_cruise_msg(True, 11, gas=True))
+    self._rx(self._user_brake_msg(False))
+    self._rx(self._pcm_cruise_msg(True, 8, gas=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_first_frame_after_init_is_not_an_exit(self):
+    self._enter_hold()
+    self._reset_safety_hooks()
+    self.safety.set_cruise_engaged_prev(True)  # no generic cruise rising edge either
+    self._rx(self._pcm_cruise_msg(True, 11, gas=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_one_grant_per_exit(self):
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(True, 11, gas=True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.set_controls_allowed(False)
+    for state in (11, 8, 8):
+      self._rx(self._pcm_cruise_msg(True, state, gas=True))
+      self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_brake_after_grant_revokes(self):
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(True, 11, gas=True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._user_brake_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_accel_inactive_while_accelerator_pressed(self):
+    # the hand-back happens with the foot on the pedal: only inactive accel passes until it is released ('overriding')
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(True, 11, gas=True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self._tx(self._accel_msg(0)))
+    self.assertFalse(self._tx(self._accel_msg(0.5)))
+    self.assertFalse(self._tx(self._accel_msg(-0.5)))
+    self._rx(self._pcm_cruise_msg(True, 8, gas=False))
+    self.assertTrue(self._tx(self._accel_msg(-0.5)))
+
+  def test_reinit_clears_hold(self):
+    self._enter_hold()
+    self._reset_safety_hooks()
+    self.safety.set_cruise_engaged_prev(True)
+    self._rx(self._pcm_cruise_msg(True, 7))  # first frame after the init: a hold, but only from here on
+    self._rx(self._pcm_cruise_msg(True, 11, gas=True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._reset_safety_hooks()
+    self.assertFalse(self._state().toyota_pcm_hold_prev)
+    self.assertTrue(self._state().toyota_res_prev)
+    self.assertEqual(255, self._state().toyota_res_edge_age)
+    self.assertEqual(0, self._state().toyota_hold_exit_pending)
+
+  # *** RES path ***
+
+  def _res_exit(self, pre: int | None, post: int | None, brake_between=False):
+    """Hold, then a RES rising edge `pre` samples before the exit frame or `post` samples after it."""
+    self._enter_hold()
+    if pre is not None:
+      self._rx(self._res_msg(True))
+      for _ in range(pre):
+        self._rx(self._res_msg(False))
+    self._rx(self._pcm_cruise_msg(True, 11))
+    if post is not None:
+      for _ in range(post):
+        self._rx(self._res_msg(False))
+      if brake_between:
+        self._rx(self._user_brake_msg(True))
+        self._rx(self._user_brake_msg(False))
+      self._rx(self._res_msg(True))
+    return self.safety.get_controls_allowed()
+
+  def test_res_window_before_exit(self):
+    for pre in range(4):
+      with self.subTest(pre=pre):
+        self._reset_safety_hooks()
+        self.safety.set_controls_allowed(False)
+        expected = self.RES_PATH and pre < 2
+        self.assertEqual(expected, self._res_exit(pre, None))
+
+  def test_res_window_after_exit(self):
+    for post in range(4):
+      with self.subTest(post=post):
+        self._reset_safety_hooks()
+        self.safety.set_controls_allowed(False)
+        expected = self.RES_PATH and post < 2
+        self.assertEqual(expected, self._res_exit(None, post))
+
+  def test_res_pending_canceled_by_brake(self):
+    self.assertFalse(self._res_exit(None, 0, brake_between=True))
+
+  def test_res_pending_canceled_by_hold_or_cruise_off(self):
+    for active, state in ((True, 7), (False, 0)):
+      with self.subTest(active=active, state=state):
+        self._reset_safety_hooks()
+        self._enter_hold()
+        self._rx(self._pcm_cruise_msg(True, 11))
+        self._rx(self._pcm_cruise_msg(active, state))
+        self.assertEqual(0, self._state().toyota_hold_exit_pending)
+        self._rx(self._res_msg(True))
+        self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_res_pending_survives_exit_frames(self):
+    # 7 -> 11 -> 8: the frames after the exit keep the pending exit until RES lands
+    self._enter_hold()
+    self._rx(self._pcm_cruise_msg(True, 11))
+    self._rx(self._pcm_cruise_msg(True, 8))
+    self._rx(self._res_msg(True))
+    self.assertEqual(self.RES_PATH, self.safety.get_controls_allowed())
+
+  def test_res_with_brake_held_never_grants(self):
+    # the RES edge comes with the brake down (ignored by the PCM, 11 of 11 logged): it can never count, even if the
+    # brake is released and the PCM leaves its hold right after
+    self._enter_hold(release_brake=False)
+    self._rx(self._res_msg(True))
+    self._rx(self._user_brake_msg(False))
+    self._rx(self._pcm_cruise_msg(True, 11))
+    self._rx(self._res_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_res_level_is_not_an_edge(self):
+    # RES held from before the hold, then an exit: no fresh press, no grant (a stuck RES bit cannot grant)
+    self._rx(self._res_msg(True))
+    self._rx(self._res_msg(True))
+    self._rx(self._pcm_cruise_msg(True, 8))
+    self._rx(self._user_brake_msg(True))
+    self._rx(self._pcm_cruise_msg(True, 7))
+    self._rx(self._user_brake_msg(False))
+    for _ in range(5):
+      self._rx(self._res_msg(True))
+    self._rx(self._pcm_cruise_msg(True, 11))
+    self._rx(self._res_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_res_first_sample_is_baseline(self):
+    self._reset_safety_hooks()
+    self._rx(self._res_msg(True))
+    self.assertEqual(255, self._state().toyota_res_edge_age)
+
+  def test_res_without_exit_never_grants(self):
+    self._enter_hold()
+    for _ in range(3):
+      self._rx(self._res_msg(True))
+      self._rx(self._res_msg(False))
+      self._rx(self._pcm_cruise_msg(True, 7))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_res_edge_age_saturates(self):
+    self._rx(self._res_msg(False))
+    self._rx(self._res_msg(True))
+    for _ in range(300):
+      self._rx(self._res_msg(False))
+    self.assertEqual(255, self._state().toyota_res_edge_age)
+
+
+class TestToyotaBrakeHoldSafety(ToyotaBrakeHoldTestBase, TestToyotaSafetyTorque):
+  __test__ = True  # TestToyotaSafetyTorque is a parameterized_class template (__test__ = False)
+  SAFETY_PARAM_SP = BRAKE_HOLD | BRAKE_HOLD_RES
+
+  def test_res_rx_check_is_liveness_exempt(self):
+    # a missing 0x361 only costs the RES hand-back: never seen, or seen and then silent, it must not exit controls
+    cfg = self.safety.safety_a.setup.current_safety_config
+    addrs = [cfg.rx_checks[i].msg[0].addr for i in range(self.safety.get_rx_checks_len())]
+    self.assertTrue(0x361 in addrs)
+    m = cfg.rx_checks[addrs.index(0x361)].msg[0]
+    self.assertTrue(m.ignore_lag_check and m.ignore_checksum and m.ignore_counter and m.ignore_quality_flag)
+    self.assertFalse(m.ignore_frequency_check)
+
+    for seen in (False, True):
+      with self.subTest(seen=seen):
+        self._reset_safety_hooks()
+        if seen:
+          self._rx(self._res_msg(False))
+        for t in (int(1e6), int(12e6)):
+          self.safety.set_timer(t)
+          for msg in (self._speed_msg(0), self._torque_meas_msg(0), self._pcm_status_msg(True), self._user_brake_msg(False),
+                      self._acc_state_msg(True), self._lkas_hud_msg(0, 0)):
+            self._rx(msg)
+          self.safety.set_controls_allowed(True)
+          self.safety.safety_tick()
+          self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_lda_button_message_staleness_is_harmless(self):
+    # safety_config_valid() wants every check seen once: 0x361 is liveness-exempt like 0x412, so it may then go silent
+    self._rx(self._res_msg(False))
+    super().test_lda_button_message_staleness_is_harmless()
+
+
+class TestToyotaBrakeHoldAcceleratorOnlySafety(ToyotaBrakeHoldTestBase, TestToyotaSafetyTorque):
+  __test__ = True  # TestToyotaSafetyTorque is a parameterized_class template (__test__ = False)
+  SAFETY_PARAM_SP = BRAKE_HOLD
+  RES_PATH = False
+
+  def test_no_res_rx_check(self):
+    cfg = self.safety.safety_a.setup.current_safety_config
+    addrs = [cfg.rx_checks[i].msg[0].addr for i in range(self.safety.get_rx_checks_len())]
+    self.assertNotIn(0x361, addrs)
+
+
+class TestToyotaBrakeHoldConfigs(unittest.TestCase):
+  """Where the flags must be inert: no grant on an accelerator exit (or a RES exit) at all."""
+
+  def _grants(self, param, param_sp, dbc="toyota_nodsu_pt_generated", brake_msg="BRAKE_MODULE"):
+    safety = libsafety_py.libsafety
+    packer = CANPackerSafety(dbc)
+    safety.init_tests()
+    pcm = "PCM_CRUISE_ALT" if param & ToyotaSafetyFlags.SECOC else "PCM_CRUISE"
+    rx = safety.safety_rx_hook
+    grants = []
+    for res_path in (False, True):
+      safety.set_current_safety_param_sp(param_sp)
+      safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
+      safety.set_cruise_engaged_prev(True)
+      if pcm == "PCM_CRUISE":
+        rx(packer.make_can_msg_safety(pcm, 0, {"CRUISE_ACTIVE": 1, "CRUISE_STATE": 7, "GAS_RELEASED": 1}))
+      rx(packer.make_can_msg_safety(brake_msg, 0, {"BRAKE_PRESSED": 0}))
+      safety.set_controls_allowed(False)
+      if res_path:
+        rx(packer.make_can_msg_safety("CLUTCH", 0, {"RES_BTN": 0}))
+        rx(packer.make_can_msg_safety("CLUTCH", 0, {"RES_BTN": 1}))
+      if pcm == "PCM_CRUISE":
+        rx(packer.make_can_msg_safety(pcm, 0, {"CRUISE_ACTIVE": 1, "CRUISE_STATE": 11, "GAS_RELEASED": int(res_path)}))
+      grants.append(bool(safety.get_controls_allowed()))
+    safety.set_current_safety_param_sp(0)
+    return grants
+
+  def _setup_flags(self, param, param_sp):
+    safety = libsafety_py.libsafety
+    safety.set_current_safety_param_sp(param_sp)
+    safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
+    flags = (bool(safety.safety_a.setup.toyota_brake_hold), bool(safety.safety_a.setup.toyota_brake_hold_res))
+    safety.set_current_safety_param_sp(0)
+    return flags
+
+  def test_setup_flags(self):
+    both = BRAKE_HOLD | BRAKE_HOLD_RES
+    self.assertEqual((True, True), self._setup_flags(73, both))
+    self.assertEqual((True, False), self._setup_flags(73, BRAKE_HOLD))
+    self.assertEqual((False, False), self._setup_flags(73, BRAKE_HOLD_RES))
+    self.assertEqual((False, False), self._setup_flags(73, 0))
+    self.assertEqual((False, False), self._setup_flags(73 | ToyotaSafetyFlags.STOCK_LONGITUDINAL, both))
+    self.assertEqual((False, False), self._setup_flags(73 | ToyotaSafetyFlags.SECOC, both))
+    self.assertEqual((False, False), self._setup_flags(73, both | ToyotaSafetyFlagsSP.GAS_INTERCEPTOR))
+    self.assertEqual((True, False), self._setup_flags(73 | ToyotaSafetyFlags.LTA, both))
+    self.assertEqual((True, False), self._setup_flags(73 | ToyotaSafetyFlags.ALT_BRAKE, both))
+    self.assertEqual((True, False), self._setup_flags(73, both | ToyotaSafetyFlagsSP.UNSUPPORTED_DSU))
+
+  def test_flags_live(self):
+    self.assertEqual([True, True], self._grants(73, BRAKE_HOLD | BRAKE_HOLD_RES))
+    self.assertEqual([True, False], self._grants(73, BRAKE_HOLD))
+
+  def test_flags_off(self):
+    self.assertEqual([False, False], self._grants(73, 0))
+    self.assertEqual([False, False], self._grants(73, BRAKE_HOLD_RES))  # RES alone does nothing
+
+  def test_inert_with_stock_longitudinal(self):
+    self.assertEqual([False, False], self._grants(73 | ToyotaSafetyFlags.STOCK_LONGITUDINAL, BRAKE_HOLD | BRAKE_HOLD_RES))
+
+  def test_inert_with_gas_interceptor(self):
+    self.assertEqual([False, False], self._grants(73, BRAKE_HOLD | BRAKE_HOLD_RES | ToyotaSafetyFlagsSP.GAS_INTERCEPTOR))
+
+  def test_inert_with_secoc(self):
+    self.assertEqual([False, False], self._grants(73 | ToyotaSafetyFlags.SECOC, BRAKE_HOLD | BRAKE_HOLD_RES,
+                                                  dbc="toyota_secoc_pt_generated"))
+
+  def test_res_path_only_with_the_plain_torque_rx_set(self):
+    # the accelerator path works everywhere openpilot longitudinal does; RES only where 0x361 is RX-checked
+    self.assertEqual([True, False], self._grants(73 | ToyotaSafetyFlags.LTA, BRAKE_HOLD | BRAKE_HOLD_RES))
+    self.assertEqual([True, False], self._grants(73 | ToyotaSafetyFlags.ALT_BRAKE, BRAKE_HOLD | BRAKE_HOLD_RES,
+                                                 dbc="toyota_new_mc_pt_generated"))
+    self.assertEqual([True, False], self._grants(73, BRAKE_HOLD | BRAKE_HOLD_RES | ToyotaSafetyFlagsSP.UNSUPPORTED_DSU))
+
+
 if __name__ == "__main__":
   unittest.main()
