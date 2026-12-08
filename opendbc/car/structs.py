@@ -171,3 +171,7 @@ class CarStateSP:
   # ORs both ADJACENT and APPROACHING into) so consumers can key on closing traffic alone
   leftBlindspotApproaching: bool = auto_field()
   rightBlindspotApproaching: bool = auto_field()
+  # HL-FEAT(brake-hold): the PCM left its standstill hold under the hand-back rule (opendbc/sunnypilot/car/toyota/brake_hold.py,
+  # the panda's twin) in this update or the last BRAKE_HOLD_GRANT_PUBLISH_FRAMES - 1, with no brake press since;
+  # selfdrived opens its re-engage window on it
+  brakeHoldExitGrant: bool = auto_field()
