@@ -18,6 +18,12 @@ class CarInterface(CarInterfaceBase):
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.sport,)
 
+  def update(self, can_packets):
+    # HL-FEAT(brake-hold): the hand-back twin reads this update's raw frames in arrival order, as the panda does
+    if self.CS.brake_hold:
+      self.CS.brake_hold_feed(can_packets)
+    return super().update(can_packets)
+
   @staticmethod
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
     return CarControllerParams(CP).ACCEL_MIN, CarControllerParams(CP).ACCEL_MAX
