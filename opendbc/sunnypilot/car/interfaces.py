@@ -220,11 +220,13 @@ def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParam
     return
   if CP.flags & ToyotaFlags.SECOC or CP_SP.enableGasInterceptor:
     return
+  safety_param = CP.safetyConfigs[0].safetyParam
+  if safety_param & ToyotaSafetyFlags.ALT_BRAKE:  # the Python twin reads BRAKE_MODULE at 0x226 (none of these is TSS2 today)
+    return
 
   CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD.value
   CP_SP.safetyParam |= ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD
 
-  safety_param = CP.safetyConfigs[0].safetyParam
   if not (safety_param & (ToyotaSafetyFlags.LTA | ToyotaSafetyFlags.ALT_BRAKE) or CP.flags & ToyotaFlags.UNSUPPORTED_DSU):
     CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES.value
     CP_SP.safetyParam |= ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES
