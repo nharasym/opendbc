@@ -18,8 +18,10 @@ The PCM's own checksummed exit is always required, so a RES bit (0x361 has no ch
 its own, a RES press with the brake held never counts, and nothing grants while the brake is pressed.
 
 The panda applies the identical machine in opendbc/safety/modes/toyota.h (toyota_brake_hold_*): the two must stay in
-lockstep (tests: opendbc/safety/tests/test_toyota_brake_hold_lockstep.py). openpilot additionally engages only after a
-fresh pandaStates confirms the panda's grant, so the only disagreement left is 'panda granted, openpilot stayed off'.
+lockstep (tests: opendbc/safety/tests/test_toyota_brake_hold_lockstep.py). The carstate feeds the raw frames of each
+update in arrival order through feed_frames(), with the panda's own filter (bus 0, length 8, PCM_CRUISE checksum), so
+several frames in one 10 ms update are seen in the order the panda saw them. openpilot additionally engages only after a
+fresh pandaStates confirms the panda's grant.
 """
 
 PCM_STANDSTILL_HOLD = 7
@@ -35,10 +37,23 @@ RES_POST_SAMPLES = 2
 RES_PCM_FRAMES = 5
 RES_AGE_MAX = 255  # saturating counters, uint8 in the panda
 
+# the frames the panda's rx hook reads for the rule (toyota.h): all on bus 0 with length 8, the PCM_CRUISE checksum checked
+# (BRAKE_MODULE at 0x226: the car start never sets the flag on an ALT_BRAKE (0x224) car, all of them pre-TSS2)
+PCM_CRUISE_ADDR = 0x1D2
+BRAKE_MODULE_ADDR = 0x226
+RES_ADDR = 0x361  # DBC name CLUTCH: RES = byte0 bit5
+RULE_BUS = 0
+RULE_LEN = 8
+
 # carstate publishes CarStateSP.brakeHoldExitGrant for this many 10 ms updates after a grant (withdrawn by any brake press):
 # selfdrived reads carStateSP through a conflating SubMaster that can drop a one-update pulse. The car controller uses the
 # raw one-update grant.
 BRAKE_HOLD_GRANT_PUBLISH_FRAMES = 10
+
+
+def toyota_checksum_valid(address: int, dat: bytes) -> bool:
+  """toyota_compute_checksum == toyota_get_checksum in the panda: address bytes + length + data bytes but the last."""
+  return ((address & 0xFF) + (address >> 8) + len(dat) + sum(dat[:-1])) & 0xFF == dat[-1]
 
 
 class BrakeHoldExitRule:
@@ -47,6 +62,27 @@ class BrakeHoldExitRule:
   def __init__(self, res_enabled: bool):
     self.res_enabled = res_enabled
     self.reset()
+
+  def feed_frames(self, can_packets) -> bool:
+    """Every frame of one update, [(nanos, [(address, dat, src), ...]), ...], in arrival order: the panda's rx hook sees
+    them one by one in that order, so the rule does too. Frames the panda's rx checks would drop (another bus, another
+    length, a bad PCM_CRUISE checksum) are skipped. True if a frame granted and no brake press followed it in this update
+    (the panda's grant would already be revoked again)."""
+    grant = False
+    for _, frames in can_packets:
+      for address, dat, src in frames:
+        if src != RULE_BUS or len(dat) != RULE_LEN:
+          continue
+        if address == PCM_CRUISE_ADDR:
+          if toyota_checksum_valid(address, dat):
+            # CRUISE_ACTIVE byte0 bit5, GAS_RELEASED byte0 bit4, CRUISE_STATE 55|4
+            grant = self.pcm_cruise(bool(dat[0] & 0x20), dat[6] >> 4, not dat[0] & 0x10) or grant
+        elif address == BRAKE_MODULE_ADDR:
+          self.brake(bool(dat[4] & 0x20))  # BRAKE_PRESSED, bit 37
+          grant = grant and not self.brake_pressed
+        elif address == RES_ADDR and self.res_enabled:
+          grant = self.res_sample(bool(dat[0] & 0x20)) or grant
+    return grant
 
   def reset(self) -> None:
     # same values as toyota_init: the first PCM_CRUISE frame after an init can never be an exit, and the first 0x361
