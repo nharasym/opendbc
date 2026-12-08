@@ -24,6 +24,8 @@ several frames in one 10 ms update are seen in the order the panda saw them. ope
 fresh pandaStates confirms the panda's grant.
 """
 
+from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
+
 PCM_STANDSTILL_HOLD = 7
 
 # windows in 0x361 samples (~15.5 Hz, 64.5 ms). Logged RES exits: first RES-high sample +10.3/+10.8/+19.9 ms after the
@@ -49,6 +51,19 @@ RULE_LEN = 8
 # selfdrived reads carStateSP through a conflating SubMaster that can drop a one-update pulse. The car controller uses the
 # raw one-update grant.
 BRAKE_HOLD_GRANT_PUBLISH_FRAMES = 10
+
+# after the PCM leaves its hold without a grant on the exit frame, the car controller and selfdrived both wait this many
+# 10 ms frames for a late one (the RES pending path: the panda grants on a 0x361 sample up to RES_PCM_FRAMES PCM_CRUISE
+# frames after the exit, <= ~16 frames with 0x1D2 jitter). Equal to the car controller's CRUISE_CANCEL_DELAY_FRAMES, so the
+# wait never delays today's cancel, which counts from the exit.
+BRAKE_HOLD_GRANT_WAIT_FRAMES = 20
+
+
+def res_hand_back_supported(CP) -> bool:
+  """The RES path needs the panda's plain torque RX set (0x226 brake, PCM_CRUISE_2) that carries the 0x361 check: no LTA,
+  no alt brake, no DSU-less car. Read by the car start and by openpilot's hold cue (dataclass or capnp CarParams)."""
+  safety_param = CP.safetyConfigs[0].safetyParam if len(CP.safetyConfigs) else 0
+  return not (safety_param & (ToyotaSafetyFlags.LTA | ToyotaSafetyFlags.ALT_BRAKE) or CP.flags & ToyotaFlags.UNSUPPORTED_DSU)
 
 
 def toyota_checksum_valid(address: int, dat: bytes) -> bool:
