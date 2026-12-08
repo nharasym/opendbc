@@ -12,6 +12,7 @@ from opendbc.car.carlog import carlog
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.toyota.values import ToyotaFlags
+from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_PUBLISH_FRAMES, BrakeHoldExitRule
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
 
 TRAFFIC_SIGNAL_MAP = {
@@ -35,6 +36,13 @@ class CarStateExt:
     self.zss_cruise_active_last = False
     self.zss_angle_offset = 0.
     self.zss_threshold_count = 0
+
+    # HL-FEAT(brake-hold): the hand-back rule, fed with every PCM_CRUISE, BRAKE_MODULE and 0x361 frame of each update
+    self.brake_hold = bool(CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD)
+    self.brake_hold_res = self.brake_hold and bool(CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES)
+    self.brake_hold_rule = BrakeHoldExitRule(self.brake_hold_res)
+    self.brake_hold_grant = False
+    self.brake_hold_grant_publish = 0
 
     """Initialize traffic signal variables"""
     self._tsgn1 = None
@@ -131,9 +139,36 @@ class CarStateExt:
 
     return 0
 
+  def update_brake_hold(self, cp: CANParser, ret_sp: structs.CarStateSP) -> None:
+    """HL-FEAT(brake-hold): run every frame of this update through the rule. CANParser keeps each message's samples in
+    order but not the order across messages inside one 10 ms update, so they are fed RES, then brake, then PCM_CRUISE.
+    That order can differ from the panda's on the rare update holding both a brake edge and the exit frame; openpilot
+    therefore only engages after the panda reports its own grant (sunnypilot/selfdrive/car/brake_hold_resume.py)."""
+    grant = False
+    if self.brake_hold_res:
+      for res in cp.vl_all["CLUTCH"]["RES_BTN"]:
+        grant = self.brake_hold_rule.res_sample(bool(res)) or grant
+    for pressed in cp.vl_all["BRAKE_MODULE"]["BRAKE_PRESSED"]:
+      self.brake_hold_rule.brake(bool(pressed))
+    pcm = cp.vl_all["PCM_CRUISE"]
+    for active, state, gas_released in zip(pcm["CRUISE_ACTIVE"], pcm["CRUISE_STATE"], pcm["GAS_RELEASED"], strict=True):
+      grant = self.brake_hold_rule.pcm_cruise(bool(active), int(state), gas_released == 0) or grant
+    self.brake_hold_grant = grant
+    # published for BRAKE_HOLD_GRANT_PUBLISH_FRAMES updates: selfdrived reads carStateSP through a conflating SubMaster,
+    # which can drop a one-update pulse. Any brake press withdraws it at once.
+    if grant:
+      self.brake_hold_grant_publish = BRAKE_HOLD_GRANT_PUBLISH_FRAMES
+    elif self.brake_hold_rule.brake_pressed:
+      self.brake_hold_grant_publish = 0
+    ret_sp.brakeHoldExitGrant = self.brake_hold_grant_publish > 0
+    self.brake_hold_grant_publish = max(self.brake_hold_grant_publish - 1, 0)
+
   def update_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
+
+    if self.brake_hold:
+      self.update_brake_hold(cp, ret_sp)
 
     if self.CP_SP.flags & ToyotaFlagsSP.SMART_DSU:
       self.acc_type = 1

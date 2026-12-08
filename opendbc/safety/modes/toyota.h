@@ -69,10 +69,27 @@
 #define TOYOTA_GAS_INTERCEPTOR_ADDR_CHECK                                                   \
   {.msg = {{0x201, 0, 6, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
 
+// HL-FEAT(brake-hold): 0x361 (DBC name CLUTCH) carries the cruise stalk's RES (byte0 bit5) at ~15.5 Hz with no checksum or
+// counter. Checked only with the RES hand-back on, and exempt from liveness: a missing 0x361 only means no RES hand-back,
+// it must never end or block normal engagement
+#define TOYOTA_BRAKE_HOLD_RES_ADDR_CHECK                                                                                                   \
+  {.msg = {{0x361, 0, 8, 15U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_lag_check = true}, { 0 }, { 0 }}},  \
+
 // MADS LDA/LKAS button decode, state in SafetyState (safety.toyota_*):
 // LKAS_STATUS is a 2-bit signal (0 off, 1 standby, 2 active); 0xFF in toyota_last_lkas_status marks the
 // edge-tracker as unsynced so the first sample after (re)init only establishes a baseline and can never count
 #define TOYOTA_LKAS_STATUS_ACTIVE 2U
+
+// HL-FEAT(brake-hold): hand-back from the PCM's standstill hold. openpilot/opendbc's sunnypilot/car/toyota/brake_hold.py
+// mirrors this machine exactly (lockstep test: tests/test_toyota_brake_hold_lockstep.py), read its docstring first.
+// After a brake press at an openpilot stop the PCM holds in CRUISE_STATE 7 with CRUISE_ACTIVE still 1; it leaves the hold
+// (7 -> 11 -> 8) only on driver input. Grant on that exit when the brake is up and the driver's input is in evidence:
+// GAS_RELEASED=0 in the exit frame itself, or (RES path) a brake-free RES rising edge in the last
+// TOYOTA_RES_PRE_SAMPLES 0x361 samples before it or the first TOYOTA_RES_POST_SAMPLES after it.
+#define TOYOTA_PCM_STANDSTILL_HOLD 7U
+#define TOYOTA_RES_PRE_SAMPLES 2U
+#define TOYOTA_RES_POST_SAMPLES 2U
+#define TOYOTA_RES_AGE_MAX 255U
 
 static uint32_t toyota_compute_checksum(const CANPacket_t *msg) {
   uint32_t len = GET_LEN(msg);
@@ -112,6 +129,47 @@ static int TOYOTA_GET_INTERCEPTOR(const CANPacket_t *msg) {
   uint16_t avg  = (uint16_t)((val1 + val2) / 2U);
 
   return (int)avg;
+}
+
+// HL-FEAT(brake-hold): one PCM_CRUISE frame. Grants on a brake-free hold exit with the accelerator, or with a recent RES
+// edge; with the RES path on, an exit without either arms the pending-exit latch for the next RES samples.
+static void toyota_brake_hold_pcm_cruise(bool cruise_engaged, uint8_t cruise_state, bool gas_pressed) {
+  const bool hold = cruise_engaged && (cruise_state == TOYOTA_PCM_STANDSTILL_HOLD);
+  const bool hold_exit = safety.toyota_pcm_hold_prev && cruise_engaged && (cruise_state != TOYOTA_PCM_STANDSTILL_HOLD);
+  if (!cruise_engaged || hold) {
+    safety.toyota_hold_exit_pending = 0U;
+  }
+
+  const bool brake_free_exit = hold_exit && !safety.brake_pressed;
+  const bool res_recent = safety_setup.toyota_brake_hold_res && (safety.toyota_res_edge_age < TOYOTA_RES_PRE_SAMPLES);
+  if (brake_free_exit && (gas_pressed || res_recent)) {
+    enter_controls();
+  }
+  if (brake_free_exit && !gas_pressed && !res_recent && safety_setup.toyota_brake_hold_res) {
+    safety.toyota_hold_exit_pending = TOYOTA_RES_POST_SAMPLES;
+  }
+  safety.toyota_pcm_hold_prev = hold;
+}
+
+// HL-FEAT(brake-hold): one 0x361 sample (RES path only). A RES edge counts only with the brake up; it grants a pending
+// exit, and otherwise stays usable for the next TOYOTA_RES_PRE_SAMPLES samples.
+static void toyota_brake_hold_res_sample(bool res) {
+  const bool res_edge = res && !safety.toyota_res_prev && !safety.brake_pressed;
+  if (res_edge) {
+    safety.toyota_res_edge_age = 0U;
+  }
+  if (!res_edge && (safety.toyota_res_edge_age < TOYOTA_RES_AGE_MAX)) {
+    safety.toyota_res_edge_age += 1U;
+  }
+  safety.toyota_res_prev = res;
+
+  if ((safety.toyota_hold_exit_pending > 0U) && res_edge) {
+    enter_controls();
+    safety.toyota_hold_exit_pending = 0U;
+  }
+  if (safety.toyota_hold_exit_pending > 0U) {
+    safety.toyota_hold_exit_pending -= 1U;
+  }
 }
 
 static void toyota_rx_hook(const CANPacket_t *msg) {
@@ -173,12 +231,25 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
       if (!safety_setup.enable_gas_interceptor) {
         safety.gas_pressed = !GET_BIT(msg, 4U);  // PCM_CRUISE.GAS_RELEASED
       }
+
+      // HL-FEAT(brake-hold): PCM_CRUISE.CRUISE_STATE (55|4) and the frame's own GAS_RELEASED
+      if (safety_setup.toyota_brake_hold) {
+        toyota_brake_hold_pcm_cruise(cruise_engaged, (uint8_t)(msg->data[6] >> 4U), !GET_BIT(msg, 4U));
+      }
     }
     if (!safety_setup.toyota_alt_brake && msg_matches(msg, 0x226U, 0U)) {
       safety.brake_pressed = GET_BIT(msg, 37U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_nodsu_pt_generated.dbc)
     }
     if (safety_setup.toyota_alt_brake && msg_matches(msg, 0x224U, 0U)) {
       safety.brake_pressed = GET_BIT(msg, 5U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_new_mc_pt_generated.dbc)
+    }
+
+    // HL-FEAT(brake-hold): 0x361 byte0 bit5 is RES; any brake press, however short, cancels a pending hold exit
+    if (safety_setup.toyota_brake_hold_res && msg_matches(msg, 0x361U, 0U)) {
+      toyota_brake_hold_res_sample(GET_BIT(msg, 5U));
+    }
+    if (safety.brake_pressed) {
+      safety.toyota_hold_exit_pending = 0U;
     }
   }
 
@@ -473,6 +544,9 @@ static safety_config toyota_init(uint16_t param) {
 
   const uint16_t TOYOTA_PARAM_SP_UNSUPPORTED_DSU = 1;
   const uint16_t TOYTOA_PARAM_SP_GAS_INTERCEPTOR = 2;
+  // HL-FEAT(brake-hold): CarParamsSP.safetyParam is Int16 on the Python side, so 0x4000 is the highest usable bit
+  const uint16_t TOYOTA_PARAM_SP_BRAKE_HOLD = 0x4000U;
+  const uint16_t TOYOTA_PARAM_SP_BRAKE_HOLD_RES = 0x2000U;
 
 #ifdef ALLOW_DEBUG
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
@@ -497,6 +571,19 @@ static safety_config toyota_init(uint16_t param) {
   if (safety_setup.toyota_stock_longitudinal || safety_setup.toyota_secoc) {
     safety_setup.enable_gas_interceptor = false;
   }
+
+  // HL-FEAT(brake-hold): openpilot longitudinal only, not SecOC, not with the gas interceptor. The RES path also needs the
+  // plain torque (LKA) RX set with 0x226 and the DSU's PCM_CRUISE_2, the only one that carries the 0x361 check below.
+  safety_setup.toyota_brake_hold = GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_BRAKE_HOLD) &&
+                                   !safety_setup.toyota_stock_longitudinal && !safety_setup.toyota_secoc &&
+                                   !safety_setup.enable_gas_interceptor;
+  safety_setup.toyota_brake_hold_res = safety_setup.toyota_brake_hold &&
+                                       GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_BRAKE_HOLD_RES) &&
+                                       !safety_setup.toyota_lta && !safety_setup.toyota_alt_brake && !toyota_unsupported_dsu;
+  safety.toyota_pcm_hold_prev = false;
+  safety.toyota_res_prev = true;
+  safety.toyota_res_edge_age = TOYOTA_RES_AGE_MAX;
+  safety.toyota_hold_exit_pending = 0U;
 
   safety_config ret;
   if (safety_setup.toyota_secoc) {
@@ -533,6 +620,12 @@ static safety_config toyota_init(uint16_t param) {
       TOYOTA_RX_CHECKS(false)
       TOYOTA_PCM_CRUISE_2_ADDR_CHECK
     };
+    // HL-FEAT(brake-hold): the same set plus 0x361 for the RES hand-back
+    static const RxCheck toyota_lka_brake_hold_res_rx_checks[] = {
+      TOYOTA_RX_CHECKS(false)
+      TOYOTA_PCM_CRUISE_2_ADDR_CHECK
+      TOYOTA_BRAKE_HOLD_RES_ADDR_CHECK
+    };
     static const RxCheck toyota_lka_alt_brake_rx_checks[] = {
       TOYOTA_ALT_BRAKE_RX_CHECKS(false)
       TOYOTA_PCM_CRUISE_2_ADDR_CHECK
@@ -549,6 +642,8 @@ static safety_config toyota_init(uint16_t param) {
     if (!safety_setup.toyota_alt_brake) {
       if (toyota_unsupported_dsu) {
         SET_RX_CHECKS(toyota_lka_unsupported_dsu_rx_checks, ret);
+      } else if (safety_setup.toyota_brake_hold_res) {
+        SET_RX_CHECKS(toyota_lka_brake_hold_res_rx_checks, ret);
       } else {
         SET_RX_CHECKS(toyota_lka_rx_checks, ret);
       }

@@ -16,6 +16,9 @@ class ToyotaFlagsSP(IntFlag):
   STOP_AND_GO_HACK = 16
   TSS2_SMOOTH = 32
   STOCK_HUD_LAT_OFF = 64  # HL-FEAT(stock-hud-lat-off): 32 is upstream's TSS2_SMOOTH
+  # HL-FEAT(brake-hold): high bits, far from upstream's next ones (flags is UInt32). See brake_hold.py.
+  STANDSTILL_BRAKE_HOLD = 2 ** 20      # accelerator hand-back from Toyota's standstill hold
+  STANDSTILL_BRAKE_HOLD_RES = 2 ** 21  # RES hand-back as well (only together with STANDSTILL_BRAKE_HOLD)
 
 
 # kiBP, kiV for the PCM accel PID with TSS2_SMOOTH
@@ -26,3 +29,7 @@ class ToyotaSafetyFlagsSP:
   DEFAULT = 0
   UNSUPPORTED_DSU = 1
   GAS_INTERCEPTOR = 2
+  # HL-FEAT(brake-hold): CarParamsSP.safetyParam is Int16, so 0x8000 raises in pycapnp and would crash card at car
+  # start: 0x4000 is the highest usable bit. The RES path has its own bit so it can be switched off on its own.
+  STANDSTILL_BRAKE_HOLD = 0x4000
+  STANDSTILL_BRAKE_HOLD_RES = 0x2000
