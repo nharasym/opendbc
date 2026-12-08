@@ -10,7 +10,7 @@ from opendbc.car import structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.toyota.carcontroller import BRAKE_CLEAR_MIN_FRAMES, BRAKE_HOLD_GRACE_FRAMES, CRUISE_CANCEL_DELAY_FRAMES
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
-from opendbc.sunnypilot.car.interfaces import setup_interfaces
+from opendbc.sunnypilot.car.interfaces import _initialize_toyota_brake_hold, setup_interfaces
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 ACC_CONTROL_ADDR = 0x343  # CANCEL_REQ = data[3] & 0x01
@@ -75,6 +75,14 @@ class TestBrakeHoldCarStart(unittest.TestCase):
 
   def test_not_tss2(self):
     self.assertEqual((False, False, 0), self._flags("TOYOTA_COROLLA"))
+
+  def test_alt_brake_never(self):
+    # the Python twin reads BRAKE_MODULE at 0x226: an ALT_BRAKE (0x224) car is never flagged (none of them is TSS2 today)
+    CI = build_interface()
+    CI.CP.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.ALT_BRAKE.value
+    CP_SP = structs.CarParamsSP()
+    _initialize_toyota_brake_hold(CI.CP, CP_SP, self.ON)
+    self.assertEqual((0, 0), (CP_SP.flags, CP_SP.safetyParam))
 
   def test_res_path_needs_the_plain_rx_set(self):
     # angle-control (LTA) TSS2: accelerator path only
