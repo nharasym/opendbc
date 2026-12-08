@@ -10,6 +10,9 @@
    taps, RES presses and hold exits, fed in arrival order to both.
 3. The real carstate: the same frames, one per update, through a TOYOTA_HIGHLANDER_TSS2 CarInterface must raise
    CarStateSP.brakeHoldExitGrant exactly where the panda's rule granted (parse + feed + rule).
+4. The real carstate with SEVERAL frames per 10 ms update, as card delivers them (review fix, panda F1): the review's
+   ordering cases A-D, and random real-rate sequences with mixed packets, 0x361 stalls and frames the panda's rx checks
+   drop (bad PCM_CRUISE checksum, another bus, another length): the update's grant must equal the panda's, both ways.
 Invariants checked on the way: nothing grants with the flag off but the generic rising edge, a RES sample never grants
 without the PCM's own exit, RES with the brake down never grants, and nothing grants while the brake is pressed.
 """
@@ -209,13 +212,18 @@ class TestToyotaBrakeHoldLockstep(unittest.TestCase):
 
 
 class TestToyotaBrakeHoldCarState(unittest.TestCase):
-  """The real Highlander carstate (CANParser + update_brake_hold) against the panda, one frame per 10 ms update."""
+  """The real Highlander carstate (CarInterface.update -> brake_hold_feed -> update_brake_hold) against the panda, one frame
+  per 10 ms update."""
 
   @classmethod
   def setUpClass(cls):
     cls.panda = Panda()
     cls.packer = CANPacker(DBC)
-    cls.cis = {}
+    cls.cis = cls.make_interfaces()
+
+  @staticmethod
+  def make_interfaces() -> dict:
+    cis = {}
     for config, (_, flags_sp, _) in CONFIGS.items():
       CarInterface = interfaces["TOYOTA_HIGHLANDER_TSS2"]
       fingerprint = {i: {} for i in range(7)}
@@ -223,7 +231,8 @@ class TestToyotaBrakeHoldCarState(unittest.TestCase):
       CP_SP = CarInterface.get_params_sp(CP, "TOYOTA_HIGHLANDER_TSS2", fingerprint, [], alpha_long=True, is_release_sp=False,
                                          docs=False)
       CP_SP.flags |= int(flags_sp)
-      cls.cis[config] = CarInterface(CP, CP_SP)
+      cis[config] = CarInterface(CP, CP_SP)
+    return cis
 
   def _frame(self, ev):
     kind, *v = ev
@@ -237,6 +246,7 @@ class TestToyotaBrakeHoldCarState(unittest.TestCase):
     param_sp, _, res_path = CONFIGS[config]
     CI = self.cis[config]
     CI.CS.brake_hold_rule.reset()
+    CI.CS.brake_hold_frames_grant = False
     self.panda.reset(param_sp)
     CI.CS.brake_hold_grant_publish = 0
     twin = PythonTwin(res_path, config != "off")
@@ -269,3 +279,171 @@ class TestToyotaBrakeHoldCarState(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+# *** several frames per update (REVIEW FIXES item 4) ***
+
+def update_sequence(rng: random.Random, duration_s: float = 6.0, noise: bool = True) -> list[list]:
+  """random_sequence's driver and PCM, with arrival times, grouped into 10 ms updates (card drains the CAN socket every
+  10 ms). 0x361 stalls now and then (it is liveness-exempt), and with noise, frames the panda's rx checks drop."""
+  t_pcm, t_brake, t_res = (rng.uniform(0, p) for p in (0.030, 0.025, 0.0645))
+  t = 0.0
+  pcm_state, active, gas, brake, res = 8, 1, 0, 0, 0
+  stall_until = -1.0
+  timed = []
+  while t < duration_s:
+    nxt = min(t_pcm, t_brake, t_res)
+    t = nxt
+    r = rng.random()
+    if r < 0.02:
+      brake = 1 - brake
+    elif r < 0.035:
+      gas = 1 - gas
+    elif r < 0.05:
+      res = 1 - res
+    r = rng.random()
+    if active and pcm_state == 8 and brake and r < 0.3:
+      pcm_state = 11
+    elif pcm_state == 11 and r < 0.5:
+      pcm_state = rng.choice((7, 8))
+    elif active and pcm_state == 7 and not brake and (gas or res or r < 0.01) and r < 0.4:
+      pcm_state = 11 if rng.random() < 0.8 else 8
+    elif r < 0.004:
+      active, pcm_state = (0, 0) if active else (1, 8)
+    elif r < 0.006:
+      pcm_state = rng.randrange(16)
+    if nxt == t_pcm:
+      timed.append((t, ("pcm", active, pcm_state, gas)))
+      t_pcm += 0.030 + rng.uniform(-0.003, 0.003)
+    elif nxt == t_brake:
+      timed.append((t, ("brake", brake)))
+      t_brake += 0.025 + rng.uniform(-0.002, 0.002)
+    else:
+      if t >= stall_until:
+        timed.append((t, ("res", res)))
+        if rng.random() < 0.02:
+          stall_until = t + rng.uniform(0.2, 2.0)
+      t_res += 0.0645 + rng.uniform(-0.006, 0.010)
+    if noise and rng.random() < 0.02:
+      kind = rng.choice(("pcm_bad_checksum", "pcm_bus2", "brake_bus1", "brake_short", "res_bus2", "res_short"))
+      timed.append((t, (kind, rng.randrange(2), rng.choice((7, 8, 11)), rng.randrange(2))))
+  updates: list[list] = [[] for _ in range(int(max(tt for tt, _ in timed) / 0.01) + 1)]
+  for tt, ev in timed:
+    updates[int(tt / 0.01)].append(ev)
+  return updates
+
+
+class TestToyotaBrakeHoldCarStateMultiFrame(unittest.TestCase):
+  """The real Highlander carstate fed several frames per update in one CI.update call, against the panda fed the same
+  bytes in the same order: per update, the carstate's grant must be the panda's (any rule grant not revoked by a later
+  brake press in the update)."""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.panda = Panda()
+    cls.packer = CANPacker(DBC)
+    cls.cis = TestToyotaBrakeHoldCarState.make_interfaces()
+
+  def _raw(self, ev) -> tuple[int, bytes, int]:
+    kind, *v = ev
+    base = kind.split("_")[0]
+    if base == "pcm":
+      addr, dat, bus = self.packer.make_can_msg("PCM_CRUISE", 0, {"CRUISE_ACTIVE": v[0], "CRUISE_STATE": v[1], "GAS_RELEASED": int(not v[2])})
+    elif base == "brake":
+      addr, dat, bus = self.packer.make_can_msg("BRAKE_MODULE", 0, {"BRAKE_PRESSED": v[0]})
+    else:
+      addr, dat, bus = self.packer.make_can_msg("CLUTCH", 0, {"RES_BTN": v[0]})
+    if kind.endswith("bad_checksum"):
+      dat = bytes(dat[:7]) + bytes([dat[7] ^ 0x5A])
+    elif kind.endswith("short"):
+      dat = bytes(dat[:7])
+    elif "_bus" in kind:
+      bus = int(kind[-1])
+    return addr, bytes(dat), bus
+
+  def _run(self, config: str, updates: list[list]) -> tuple[int, int]:
+    """(updates where both granted, total frames). Fails on any update where they differ."""
+    param_sp, _, _ = CONFIGS[config]
+    CI = self.cis[config]
+    CI.CS.brake_hold_rule.reset()
+    CI.CS.brake_hold_frames_grant = False
+    CI.CS.brake_hold_grant_publish = 0
+    self.panda.reset(param_sp)
+    active_prev = False
+    both = frames = 0
+    publish = 0
+    t = 0
+    for u, evs in enumerate(updates):
+      t += 10_000_000
+      raws = [self._raw(ev) for ev in evs]
+      expected = False
+      for ev, (addr, dat, bus) in zip(evs, raws, strict=True):
+        self.panda.safety.set_controls_allowed(False)
+        self.panda.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+        allowed = bool(self.panda.safety.get_controls_allowed())
+        edge = False
+        if ev[0] == "pcm":
+          edge = bool(ev[1]) and not active_prev
+          active_prev = bool(ev[1])
+        if allowed and not edge:
+          expected = True
+        if ev[0] == "brake" and ev[1]:
+          expected = False  # a brake press after the grant revokes it (generic_rx_checks)
+      frames += len(evs)
+      CS, CS_SP = CI.update([(t, raws)])
+      self.assertEqual(expected, CI.CS.brake_hold_grant, f"{config} update {u} {evs} after {updates[max(0, u - 6):u]}")
+      self.assertNotEqual(config, "off" if expected else None)
+      publish = BRAKE_HOLD_GRANT_PUBLISH_FRAMES if expected else (0 if CI.CS.brake_hold_rule.brake_pressed else publish)
+      self.assertEqual(publish > 0, CS_SP.brakeHoldExitGrant, f"{config} update {u}")
+      publish = max(publish - 1, 0)
+      both += expected
+    return both, frames
+
+  @staticmethod
+  def _hold_prefix() -> list[list]:
+    # engaged at a stop, the brake, 8 -> 11 -> 7, sitting in the hold with the brake down
+    ups = [[("res", 0)], [("pcm", 1, 8, 0)], [("brake", 1)], [("pcm", 1, 11, 0)], [("pcm", 1, 7, 0)]]
+    return ups + [[("pcm", 1, 7, 0)], [("res", 0)], [("brake", 1)]] * 3
+
+  def _cases(self) -> dict:
+    released = self._hold_prefix() + [[("brake", 0)], [("pcm", 1, 7, 0)], [("res", 0)], [("pcm", 1, 7, 0)]]
+    return {
+      # the review's cases (twin_multiframe.py): the panda's arrival order decides
+      "A brake release after the accelerator exit frame": ("accel", self._hold_prefix() + [[("pcm", 1, 11, 1), ("brake", 0)], [("pcm", 1, 8, 1)]], 0),
+      "A2 brake release before it": ("accel", self._hold_prefix() + [[("brake", 0), ("pcm", 1, 11, 1)], [("pcm", 1, 8, 1)]], 1),
+      "B third 0x361 sample after the exit": ("res", released + [[("pcm", 1, 11, 0), ("res", 0)], [("pcm", 1, 8, 0)], [("res", 0)],
+                                                               [("pcm", 1, 8, 0)], [("res", 1)]], 0),
+      "B2 second sample after the exit": ("res", released + [[("res", 0), ("pcm", 1, 11, 0)], [("pcm", 1, 8, 0)], [("res", 0)],
+                                                           [("pcm", 1, 8, 0)], [("res", 1)]], 1),
+      "C brake then RES in one update": ("res", released + [[("brake", 1), ("res", 1)], [("brake", 0)], [("pcm", 1, 11, 0)], [("res", 1)]], 0),
+      # the RES edge came with the brake still up (arrival order), so it counts in the pre-exit window
+      "C2 RES then brake in one update": ("res", released + [[("res", 0)], [("res", 1), ("brake", 1)], [("brake", 0)],
+                                                           [("pcm", 1, 11, 0)], [("res", 1)]], 1),
+      "D return to the hold, then RES, one update": ("res", released + [[("res", 0)], [("pcm", 1, 11, 0)], [("pcm", 1, 7, 0), ("res", 1)]], 0),
+      "D2 RES, then the return to the hold": ("res", released + [[("res", 0)], [("pcm", 1, 11, 0)], [("res", 1), ("pcm", 1, 7, 0)]], 1),
+      "grant then brake press in one update": ("accel", released + [[("pcm", 1, 11, 1), ("brake", 1)], [("pcm", 1, 8, 1)]], 0),
+      "exit with a bad checksum is no exit": ("accel", released + [[("pcm_bad_checksum", 1, 11, 1)], [("pcm", 1, 7, 0)]], 0),
+      "exit frame on another bus is no exit": ("accel", released + [[("pcm_bus2", 1, 11, 1)], [("pcm", 1, 7, 0)]], 0),
+      "brake on another bus is ignored": ("accel", released + [[("brake_bus1", 1, 0, 0), ("pcm", 1, 11, 1)]], 1),
+      "RES on another bus is ignored": ("res", released + [[("res", 0)], [("res_bus2", 1, 0, 0), ("pcm", 1, 11, 0)], [("res_short", 1, 0, 0)]], 0),
+    }
+
+  def test_ordering_cases(self):
+    for name, (config, updates, grants) in self._cases().items():
+      with self.subTest(name=name):
+        both, _ = self._run(config, updates)
+        self.assertEqual(grants, both)
+
+  def test_random_multi_frame_updates(self):
+    rng = random.Random(20261208)
+    totals = {c: 0 for c in CONFIGS}
+    multi = 0
+    for _ in range(150):
+      updates = update_sequence(rng)
+      multi += sum(len(u) > 1 for u in updates)
+      for config in CONFIGS:
+        totals[config] += self._run(config, updates)[0]
+    self.assertEqual(0, totals["off"])
+    self.assertGreater(totals["accel"], 20)
+    self.assertGreater(totals["res"], totals["accel"])
+    self.assertGreater(multi, 10000)  # most updates hold several frames

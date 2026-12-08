@@ -37,10 +37,11 @@ class CarStateExt:
     self.zss_angle_offset = 0.
     self.zss_threshold_count = 0
 
-    # HL-FEAT(brake-hold): the hand-back rule, fed with every PCM_CRUISE, BRAKE_MODULE and 0x361 frame of each update
+    # HL-FEAT(brake-hold): the hand-back rule, fed with the raw frames of each update in arrival order (brake_hold_feed)
     self.brake_hold = bool(CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD)
     self.brake_hold_res = self.brake_hold and bool(CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES)
     self.brake_hold_rule = BrakeHoldExitRule(self.brake_hold_res)
+    self.brake_hold_frames_grant = False
     self.brake_hold_grant = False
     self.brake_hold_grant_publish = 0
 
@@ -139,20 +140,17 @@ class CarStateExt:
 
     return 0
 
-  def update_brake_hold(self, cp: CANParser, ret_sp: structs.CarStateSP) -> None:
-    """HL-FEAT(brake-hold): run every frame of this update through the rule. CANParser keeps each message's samples in
-    order but not the order across messages inside one 10 ms update, so they are fed RES, then brake, then PCM_CRUISE.
-    That order can differ from the panda's on the rare update holding both a brake edge and the exit frame; openpilot
-    therefore only engages after the panda reports its own grant (sunnypilot/selfdrive/car/brake_hold_resume.py)."""
-    grant = False
-    if self.brake_hold_res:
-      for res in cp.vl_all["CLUTCH"]["RES_BTN"]:
-        grant = self.brake_hold_rule.res_sample(bool(res)) or grant
-    for pressed in cp.vl_all["BRAKE_MODULE"]["BRAKE_PRESSED"]:
-      self.brake_hold_rule.brake(bool(pressed))
-    pcm = cp.vl_all["PCM_CRUISE"]
-    for active, state, gas_released in zip(pcm["CRUISE_ACTIVE"], pcm["CRUISE_STATE"], pcm["GAS_RELEASED"], strict=True):
-      grant = self.brake_hold_rule.pcm_cruise(bool(active), int(state), gas_released == 0) or grant
+  def brake_hold_feed(self, can_packets) -> None:
+    """HL-FEAT(brake-hold): the raw frames of this update, before parsing (called from the Toyota CarInterface.update). The
+    CANParser keeps each message's samples in order but not the order across messages inside one 10 ms update; the panda
+    sees arrival order, so the rule reads the raw frames in that order (review fix, panda F1)."""
+    self.brake_hold_frames_grant = self.brake_hold_rule.feed_frames(can_packets) or self.brake_hold_frames_grant
+
+  def update_brake_hold(self, ret_sp: structs.CarStateSP) -> None:
+    """HL-FEAT(brake-hold): this update's grant (from brake_hold_feed), raw for the car controller and published for
+    selfdrived."""
+    grant = self.brake_hold_frames_grant
+    self.brake_hold_frames_grant = False
     self.brake_hold_grant = grant
     # published for BRAKE_HOLD_GRANT_PUBLISH_FRAMES updates: selfdrived reads carStateSP through a conflating SubMaster,
     # which can drop a one-update pulse. Any brake press withdraws it at once.
@@ -168,7 +166,7 @@ class CarStateExt:
     cp_cam = can_parsers[Bus.cam]
 
     if self.brake_hold:
-      self.update_brake_hold(cp, ret_sp)
+      self.update_brake_hold(ret_sp)
 
     if self.CP_SP.flags & ToyotaFlagsSP.SMART_DSU:
       self.acc_type = 1
