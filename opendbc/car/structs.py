@@ -145,6 +145,10 @@ class CarControlSP:
   leadTwo: 'LeadData' = field(default_factory=lambda: LeadData())
   intelligentCruiseButtonManagement: 'IntelligentCruiseButtonManagement' = field(default_factory=lambda: IntelligentCruiseButtonManagement())
   speedLimitResolved: float = auto_field()
+  # HL-FEAT(brake-hold): selfdrived's hand-back is armed, or its re-engage window is open with nothing blocking the engage
+  # (sunnypilot/selfdrive/car/brake_hold_resume.py). The Toyota car controller holds back its cancel only while this is
+  # set; missing or unpublished reads False, which is today's cancel
+  brakeHoldReady: bool = auto_field()
 
   @auto_dataclass
   class Param:
