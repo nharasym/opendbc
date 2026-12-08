@@ -365,7 +365,9 @@ typedef struct {
   bool toyota_pcm_hold_prev;         // previous PCM_CRUISE frame was CRUISE_ACTIVE with CRUISE_STATE 7
   bool toyota_res_prev;              // previous 0x361 RES sample, true after init so the first sample is only a baseline
   uint8_t toyota_res_edge_age;       // 0x361 samples since the last brake-free RES rising edge, saturating
+  uint8_t toyota_res_edge_pcm_age;   // PCM_CRUISE frames since that edge, saturating (the pre-exit window by time)
   uint8_t toyota_hold_exit_pending;  // 0x361 samples left in which a RES edge can still claim a brake-free hold exit
+  uint8_t toyota_hold_exit_pcm_left; // PCM_CRUISE frames left for that pending exit (the post-exit window by time)
 
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
