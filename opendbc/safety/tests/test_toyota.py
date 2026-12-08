@@ -6,6 +6,7 @@ import unittest
 import itertools
 
 from opendbc.car.toyota.values import ToyotaSafetyFlags
+from opendbc.sunnypilot.car.toyota.brake_hold import RES_PCM_FRAMES
 from opendbc.sunnypilot.car.toyota.values import ToyotaSafetyFlagsSP
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -816,7 +817,9 @@ class ToyotaBrakeHoldTestBase(TestToyotaSafetyBase):
     self.assertFalse(self._state().toyota_pcm_hold_prev)
     self.assertTrue(self._state().toyota_res_prev)
     self.assertEqual(255, self._state().toyota_res_edge_age)
+    self.assertEqual(255, self._state().toyota_res_edge_pcm_age)
     self.assertEqual(0, self._state().toyota_hold_exit_pending)
+    self.assertEqual(0, self._state().toyota_hold_exit_pcm_left)
 
   # *** RES path ***
 
@@ -918,6 +921,66 @@ class ToyotaBrakeHoldTestBase(TestToyotaSafetyBase):
     for _ in range(300):
       self._rx(self._res_msg(False))
     self.assertEqual(255, self._state().toyota_res_edge_age)
+
+  # the RES windows by time (REVIEW FIXES item 5): 0x361 is liveness-exempt, so its sample count alone can freeze
+
+  def test_res_edge_pcm_age_saturates(self):
+    self._rx(self._res_msg(False))
+    self._rx(self._res_msg(True))
+    for _ in range(300):
+      self._rx(self._pcm_cruise_msg(True, 8))
+    self.assertEqual(255, self._state().toyota_res_edge_pcm_age)
+
+  def test_res_pre_window_expires_by_pcm_frames(self):
+    # a brake-free RES edge the PCM ignored, then no 0x361 sample at all: the edge counts for RES_PCM_FRAMES frames only
+    for frames in range(RES_PCM_FRAMES + 3):
+      with self.subTest(frames=frames):
+        self._reset_safety_hooks()
+        self.safety.set_controls_allowed(False)
+        self._enter_hold()
+        self._rx(self._res_msg(True))
+        for _ in range(frames):
+          self._rx(self._pcm_cruise_msg(True, 7))
+          self._rx(self._user_brake_msg(False))
+        self._rx(self._pcm_cruise_msg(True, 11))
+        self.assertEqual(self.RES_PATH and frames < RES_PCM_FRAMES, self.safety.get_controls_allowed())
+
+  def test_res_pending_expires_by_pcm_frames(self):
+    # an exit with neither the accelerator nor RES, then no 0x361 sample: the pending exit lasts RES_PCM_FRAMES frames
+    for frames in range(RES_PCM_FRAMES + 3):
+      with self.subTest(frames=frames):
+        self._reset_safety_hooks()
+        self.safety.set_controls_allowed(False)
+        self._enter_hold()
+        self._rx(self._pcm_cruise_msg(True, 11))
+        for _ in range(frames):
+          self._rx(self._pcm_cruise_msg(True, 8))
+        self.assertEqual(self.RES_PATH and frames < RES_PCM_FRAMES, self._state().toyota_hold_exit_pending > 0)
+        self._rx(self._res_msg(True))
+        self.assertEqual(self.RES_PATH and frames < RES_PCM_FRAMES, self.safety.get_controls_allowed())
+
+  def test_res_stall_cannot_hold_the_windows_open(self):
+    # the review's stale_res.py: 30 s without 0x361 after an ignored RES edge, and after a pending exit
+    self._enter_hold()
+    self._rx(self._res_msg(True))
+    for _ in range(1000):
+      self._rx(self._pcm_cruise_msg(True, 7))
+      self._rx(self._user_brake_msg(False))
+    self._rx(self._pcm_cruise_msg(True, 11))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+    self._reset_safety_hooks()
+    self.safety.set_controls_allowed(False)
+    self._enter_hold()
+    for _ in range(3):
+      self._rx(self._res_msg(False))
+    self._rx(self._pcm_cruise_msg(True, 11))
+    for _ in range(1000):
+      self._rx(self._pcm_cruise_msg(True, 8))
+      self._rx(self._user_brake_msg(False))
+    self.assertEqual(0, self._state().toyota_hold_exit_pending)
+    self._rx(self._res_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
 
 
 class TestToyotaBrakeHoldSafety(ToyotaBrakeHoldTestBase, TestToyotaSafetyTorque):

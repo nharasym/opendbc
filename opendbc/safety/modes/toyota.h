@@ -85,10 +85,15 @@
 // After a brake press at an openpilot stop the PCM holds in CRUISE_STATE 7 with CRUISE_ACTIVE still 1; it leaves the hold
 // (7 -> 11 -> 8) only on driver input. Grant on that exit when the brake is up and the driver's input is in evidence:
 // GAS_RELEASED=0 in the exit frame itself, or (RES path) a brake-free RES rising edge in the last
-// TOYOTA_RES_PRE_SAMPLES 0x361 samples before it or the first TOYOTA_RES_POST_SAMPLES after it.
+// TOYOTA_RES_PRE_SAMPLES 0x361 samples before it or the first TOYOTA_RES_POST_SAMPLES after it, each window also no
+// longer than TOYOTA_RES_PCM_FRAMES PCM_CRUISE frames.
+// Both RES windows also close after TOYOTA_RES_PCM_FRAMES PCM_CRUISE frames (33 Hz, 30.2 ms median: ~150 ms), so a 0x361
+// stall (it is liveness-exempt) can never hold one open. The logged RES samples land within one PCM_CRUISE frame of the
+// exit, and two 0x361 samples (<= 129 ms) always fit in five frames.
 #define TOYOTA_PCM_STANDSTILL_HOLD 7U
 #define TOYOTA_RES_PRE_SAMPLES 2U
 #define TOYOTA_RES_POST_SAMPLES 2U
+#define TOYOTA_RES_PCM_FRAMES 5U
 #define TOYOTA_RES_AGE_MAX 255U
 
 static uint32_t toyota_compute_checksum(const CANPacket_t *msg) {
@@ -136,17 +141,25 @@ static int TOYOTA_GET_INTERCEPTOR(const CANPacket_t *msg) {
 static void toyota_brake_hold_pcm_cruise(bool cruise_engaged, uint8_t cruise_state, bool gas_pressed) {
   const bool hold = cruise_engaged && (cruise_state == TOYOTA_PCM_STANDSTILL_HOLD);
   const bool hold_exit = safety.toyota_pcm_hold_prev && cruise_engaged && (cruise_state != TOYOTA_PCM_STANDSTILL_HOLD);
-  if (!cruise_engaged || hold) {
+  if (safety.toyota_hold_exit_pcm_left > 0U) {
+    safety.toyota_hold_exit_pcm_left -= 1U;
+  }
+  if (!cruise_engaged || hold || (safety.toyota_hold_exit_pcm_left == 0U)) {
     safety.toyota_hold_exit_pending = 0U;
   }
 
   const bool brake_free_exit = hold_exit && !safety.brake_pressed;
-  const bool res_recent = safety_setup.toyota_brake_hold_res && (safety.toyota_res_edge_age < TOYOTA_RES_PRE_SAMPLES);
+  const bool res_recent = safety_setup.toyota_brake_hold_res && (safety.toyota_res_edge_age < TOYOTA_RES_PRE_SAMPLES) &&
+                          (safety.toyota_res_edge_pcm_age < TOYOTA_RES_PCM_FRAMES);
   if (brake_free_exit && (gas_pressed || res_recent)) {
     enter_controls();
   }
   if (brake_free_exit && !gas_pressed && !res_recent && safety_setup.toyota_brake_hold_res) {
     safety.toyota_hold_exit_pending = TOYOTA_RES_POST_SAMPLES;
+    safety.toyota_hold_exit_pcm_left = TOYOTA_RES_PCM_FRAMES;
+  }
+  if (safety.toyota_res_edge_pcm_age < TOYOTA_RES_AGE_MAX) {
+    safety.toyota_res_edge_pcm_age += 1U;
   }
   safety.toyota_pcm_hold_prev = hold;
 }
@@ -157,6 +170,7 @@ static void toyota_brake_hold_res_sample(bool res) {
   const bool res_edge = res && !safety.toyota_res_prev && !safety.brake_pressed;
   if (res_edge) {
     safety.toyota_res_edge_age = 0U;
+    safety.toyota_res_edge_pcm_age = 0U;
   }
   if (!res_edge && (safety.toyota_res_edge_age < TOYOTA_RES_AGE_MAX)) {
     safety.toyota_res_edge_age += 1U;
@@ -583,7 +597,9 @@ static safety_config toyota_init(uint16_t param) {
   safety.toyota_pcm_hold_prev = false;
   safety.toyota_res_prev = true;
   safety.toyota_res_edge_age = TOYOTA_RES_AGE_MAX;
+  safety.toyota_res_edge_pcm_age = TOYOTA_RES_AGE_MAX;
   safety.toyota_hold_exit_pending = 0U;
+  safety.toyota_hold_exit_pcm_left = 0U;
 
   safety_config ret;
   if (safety_setup.toyota_secoc) {
