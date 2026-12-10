@@ -41,7 +41,7 @@ def create_lta_steer_command_2(packer, frame):
 
 
 def create_accel_command(packer, accel, pcm_cancel, permit_braking, standstill_req, lead, acc_type, fcw_alert, distance,
-                         stock_idle=False):
+                         stock_idle=False, hold_stopped=False):
   # TODO: find the exact canceling bit that does not create a chime
   values = {
     "ACCEL_CMD": accel,
@@ -76,6 +76,15 @@ def create_accel_command(packer, accel, pcm_cancel, permit_braking, standstill_r
       "ALLOW_LONG_PRESS": 3,
       "ACC_CUT_IN": 0,
       "DISTANCE": 0,
+    })
+  if hold_stopped and not pcm_cancel:
+    # HL-FEAT(brake-hold-dash): the factory camera's at-a-stop bits (measured on the 2023 Highlander, bus 2, hold 1 of
+    # 2026-12-09: fe70634000f80057): RELEASE_STANDSTILL 0 (stay stopped) and ALLOW_LONG_PRESS 3, so the dash can show Toyota's
+    # "Push Cruise Control Switch or Press Accelerator to Resume". Nothing else changes: ACCEL_CMD stays what the caller sends
+    # (0 while openpilot is off, panda-enforced), and a cancel frame always keeps today's bits.
+    values.update({
+      "RELEASE_STANDSTILL": 0,
+      "ALLOW_LONG_PRESS": 3,
     })
   return packer.make_can_msg("ACC_CONTROL", 0, values)
 

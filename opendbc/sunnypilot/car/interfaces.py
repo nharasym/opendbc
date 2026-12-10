@@ -231,3 +231,8 @@ def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParam
   if res_hand_back_supported(CP):
     CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES.value
     CP_SP.safetyParam |= ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES
+
+    # HL-FEAT(brake-hold-dash): ToyotaBrakeHoldDashPrompt, latched with the hold for the car controller only. Needs the RES
+    # path: the car controller's Resume guard reads the hand-back rule's 0x361 samples, which only update with it on.
+    if int(params_dict.get("ToyotaBrakeHoldDashPrompt", 0)) == 1:
+      CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_DASH.value
