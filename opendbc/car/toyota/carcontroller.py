@@ -108,6 +108,11 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.brake_hold_grace_frames = 0
     self.brake_pressed_prev = False
     self.cc_enabled_prev = False
+    # HL-FEAT(brake-hold-dash): see hold_stopped in the 0x343 block
+    self.brake_hold_dash = (self.brake_hold and bool(self.CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES)
+                            and bool(self.CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_DASH))
+    self.brake_hold_holding = False
+    self.brake_hold_dash_spent = False
 
     # *** start long control state ***
     self.long_pid = get_long_tune(self.CP, self.params, self.CP_SP)
@@ -148,9 +153,14 @@ class CarController(CarControllerBase, GasInterceptorCarController):
       self.brake_hold_seen = False
       self.brake_hold_off_seen = False
       self.brake_hold_exit_frames = -1
+      self.brake_hold_dash_spent = False  # HL-FEAT(brake-hold-dash): each hold starts with the guard reset
     self.cc_enabled_prev = CC.enabled
 
     if self.brake_hold_armed:
+      # HL-FEAT(brake-hold-dash): Resume guard. Any 0x361 sample with RES high while armed ends the dash bits for the rest of
+      # this hold (res_prev starts True until the first sample, which errs toward today's bytes)
+      if self.brake_hold_dash and CS.brake_hold_rule.res_prev:
+        self.brake_hold_dash_spent = True
       self.brake_hold_entry_frames += 1
       self.brake_hold_seen = self.brake_hold_seen or pcm_hold
       self.brake_hold_off_seen = self.brake_hold_off_seen or not CC.enabled
@@ -170,6 +180,8 @@ class CarController(CarControllerBase, GasInterceptorCarController):
 
     if not ready:
       self.brake_hold_grace_frames = 0  # selfdrived stood down: no grace, today's cancel
+    # HL-FEAT(brake-hold-dash): the armed hold itself (the left term of keep), before any exit
+    self.brake_hold_holding = ready and self.brake_hold_armed and pcm_hold and self.brake_hold_exit_frames < 0
     keep = ready and ((self.brake_hold_armed and pcm_hold and self.brake_hold_exit_frames < 0) or self.brake_hold_grace_frames > 0)
     self.brake_hold_grace_frames = max(self.brake_hold_grace_frames - 1, 0)
     return keep
@@ -392,8 +404,15 @@ class CarController(CarControllerBase, GasInterceptorCarController):
         # cancel was road-validated with upstream bits), and the 1-3 frame engage latency.
         stock_idle = (bool(self.CP_SP.flags & ToyotaFlagsSP.STOCK_HUD_LAT_OFF)
                       and not CC.enabled and not CS.out.cruiseState.enabled)
+        # HL-FEAT(brake-hold-dash): the factory camera's at-a-stop bits, only while the driver's foot is on the brake inside
+        # the armed hold (PCM 7, no exit yet, openpilot off) and before any Resume press of this hold. Every foot-off frame,
+        # every exit and grace frame and every cancel frame keeps today's bytes, so the PCM never gets RELEASE_STANDSTILL 0
+        # after it leaves the hold.
+        hold_stopped = (self.brake_hold_dash and self.brake_hold_holding and not self.brake_hold_dash_spent
+                        and not CC.enabled and CS.out.brakePressed and not pcm_cancel_cmd and not stock_idle)
         can_sends.append(toyotacan.create_accel_command(self.packer, main_accel_cmd, pcm_cancel_cmd, self.permit_braking, self.standstill_req, lead,
-                                                        CS.acc_type, fcw_alert, self.distance_button, stock_idle=stock_idle))
+                                                        CS.acc_type, fcw_alert, self.distance_button, stock_idle=stock_idle,
+                                                        hold_stopped=hold_stopped))
         if self.CP.flags & ToyotaFlags.SECOC.value:
           acc_cmd_2 = toyotacan.create_accel_command_2(self.packer, pcm_accel_cmd)
           acc_cmd_2 = add_mac(self.secoc_key,
