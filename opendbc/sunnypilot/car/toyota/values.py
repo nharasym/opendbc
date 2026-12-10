@@ -19,6 +19,9 @@ class ToyotaFlagsSP(IntFlag):
   # HL-FEAT(brake-hold): high bits, far from upstream's next ones (flags is UInt32). See brake_hold.py.
   STANDSTILL_BRAKE_HOLD = 2 ** 20      # accelerator hand-back from Toyota's standstill hold
   STANDSTILL_BRAKE_HOLD_RES = 2 ** 21  # RES hand-back as well (only together with STANDSTILL_BRAKE_HOLD)
+  # HL-FEAT(brake-hold-dash): the factory camera's at-a-stop bits on 0x343 while the driver's foot holds the brake in the hold
+  # (car controller only, no safetyParam bit: the panda checks only ACCEL_CMD on 0x343). Only together with both bits above.
+  STANDSTILL_BRAKE_HOLD_DASH = 2 ** 22
 
 
 # kiBP, kiV for the PCM accel PID with TSS2_SMOOTH
