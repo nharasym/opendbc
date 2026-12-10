@@ -674,6 +674,27 @@ class TestBrakeHoldDash(unittest.TestCase):
         self.assertTrue(self._dash_updates(on, heads[0]))
         self._assert_fields(on, tails[0], R76_FIELDS, path)
         self._assert_same(*tails, path)
+    # the foot back on the brake inside the post-grant grace, while selfdrived's ready drop has not reached the car controller
+    # yet (1-3 updates): the PCM has left 7, so today's bytes, as with the switch off. The gas path matters most (after a RES
+    # hand-back the Resume guard has already spent the window); 3 braked updates so one of them sends ACC_CONTROL
+    for path in ("gas", "res"):
+      with self.subTest(path=path, brake="inside the grace"):
+        on, off = self._pair()
+        heads, tails = [], []
+        for rig in (on, off):
+          heads.append(rig.enter_hold() + rig.run(100, pcm=7) + rig.align(pcm=7))
+          tail = rig.run(BRAKE_CLEAR_MIN_FRAMES + 10, pcm=7, brake=False) + rig.align(pcm=7)
+          if path == "gas":
+            tail += rig.run(1, pcm=11, gasPressed=True, grant=True)
+          else:
+            tail += rig.run(1, pcm=7, res=True) + rig.run(2, pcm=11) + rig.run(1, pcm=8, grant=True)
+          tail += rig.run(3, pcm=8, gasPressed=False, brake=True) + rig.run(3, pcm=8, ready=False)
+          tails.append(tail + rig.run(40, pcm=8, brake=False) + rig.run(300, pcm=8, enabled=True, ready=True, res=False))
+        self.assertTrue(self._dash_updates(on, heads[0]))
+        braked_in_grace = [f for f in tails[0] if f.acc is not None and f.brake and f.state[1] > 0]
+        self.assertTrue(braked_in_grace, f"{path}: no ACC_CONTROL update with the brake down inside the grace")
+        self._assert_fields(on, tails[0], R76_FIELDS, f"{path}, brake inside the grace")
+        self._assert_same(*tails, f"{path}, brake inside the grace")
 
   def test_exit_without_grant_cancels_as_switch_off(self):
     # plan 11: an exit the rule does not grant ends the hold the r76 way: CANCEL_REQ, with today's other fields, on the same
@@ -866,24 +887,28 @@ class TestBrakeHoldDash(unittest.TestCase):
     # plan 17 and the hard invariant: once the PCM leaves 7 the window is over for this hold, whatever the foot does (RS 0
     # kept or sent again after an exit would hand the PCM a 0 -> 1 "go" edge at the release with no grant behind it). With
     # the brake down the rule never grants, so today's cancel follows the release, on the same update as with the switch off
-    for name, pcm_after in (("7 -> 11 -> 8", 8), ("7 -> 11 -> 7", 7)):
-      with self.subTest(name):
-        on, off = self._pair()
-        tails = []
-        for rig in (on, off):
-          rig.enter_hold()
-          rig.run(100, pcm=7)
-          rig.align(pcm=7)
-          tails.append(rig.run(2, pcm=11) + rig.run(60, pcm=pcm_after) + rig.run(400, brake=False))
-        first_exit = tails[0][0]
-        self.assertEqual((11, True), (first_exit.pcm, first_exit.brake))
-        self.assertIsNotNone(first_exit.acc)
-        self.assertEqual(R76_FIELDS, on.fields(first_exit))
-        self.assertEqual([], self._dash_updates(on, tails[0]))
-        self.assertFalse(any(f.state[1] for f in tails[0]))  # no grant: the grace never opens
-        self.assertTrue(self._cancels(on, tails[0]))
-        self._assert_same(*tails, name)
-        self.assertFalse(on.CI.CC.brake_hold_armed)
+    # Every ACC_CONTROL phase of the exit: at phase 0 the exit update itself sends ACC_CONTROL; at phases 1 and 2 the first
+    # PCM-7 update after 7 -> 11 -> 7 lands on an ACC_CONTROL frame, so bits kept a few updates past an exit show up
+    for phase in (0, 1, 2):
+      for name, pcm_after in (("7 -> 11 -> 8", 8), ("7 -> 11 -> 7", 7)):
+        with self.subTest(name, phase=phase):
+          on, off = self._pair()
+          tails = []
+          for rig in (on, off):
+            rig.enter_hold()
+            rig.run(100, pcm=7)
+            rig.align(phase, pcm=7)
+            tails.append(rig.run(2, pcm=11) + rig.run(60, pcm=pcm_after) + rig.run(400, brake=False))
+          first_exit = tails[0][0]
+          self.assertEqual((11, True), (first_exit.pcm, first_exit.brake))
+          if phase == 0:
+            self.assertIsNotNone(first_exit.acc)
+          self.assertEqual(R76_FIELDS, on.fields(next(f for f in tails[0] if f.acc is not None)))
+          self.assertEqual([], self._dash_updates(on, tails[0]))
+          self.assertFalse(any(f.state[1] for f in tails[0]))  # no grant: the grace never opens
+          self.assertTrue(self._cancels(on, tails[0]))
+          self._assert_same(*tails, f"{name}, phase {phase}")
+          self.assertFalse(on.CI.CC.brake_hold_armed)
 
   def test_res_right_after_the_release(self):
     # plan 18, the release tail: RES, the PCM's exit (11) and its grant on the update right after the release (and, worse
