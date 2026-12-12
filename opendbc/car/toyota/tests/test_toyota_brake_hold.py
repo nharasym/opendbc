@@ -400,7 +400,6 @@ class _HoldRig:
     CS.pcm_acc_status = 8
     CS.acc_type = 1             # the camera's ACC_TYPE on the car (no bus-2 ACC_CONTROL is fed here)
     CS.pcm_follow_distance = 4  # = 4 - leadDistanceBars (0 here), or the distance button toggles DISTANCE while PCM cruise is on
-    CS.brake_hold_rule.res_prev = False  # a 0x361 sample with RES low: the rule starts True until its first sample
     t.enabled = True
     t.ready = ready
     self.t, self.CI, self.frames = t, t.CI, []
@@ -418,10 +417,9 @@ class _HoldRig:
       return ret
     t.CI.apply = recording_apply
 
-  def step(self, res=None, **kw) -> _Frame:
-    """One 10 ms update with the harness's _step keywords; res is the latest 0x361 RES sample."""
-    if res is not None:
-      self.CI.CS.brake_hold_rule.res_prev = res
+  def step(self, **kw) -> _Frame:
+    """One 10 ms update with the harness's _step keywords. The car controller never reads 0x361: a RES hand-back is
+    represented only by the scripted grant (CS.brake_hold_grant)."""
     self.t._step(**kw)
     return self.frames[-1]
 
@@ -488,11 +486,11 @@ class TestBrakeHoldWireFields(unittest.TestCase):
     self._assert_fields(rig, frames, "the whole trace")
 
   def test_res_exit_is_r76(self):
-    # RES high from the update before the exit (the 0x361 sample lands 0-20 ms around it), the grant 2 updates late
+    # the RES exit as the car controller sees it: PCM 7 -> 11 -> 8 with the grant 2 updates late (RES itself is the grant)
     rig = _HoldRig(HOLD_FLAGS)
     head = self._hand_back_head(rig)
-    tail = rig.run(1, pcm=7, res=True) + rig.run(2, pcm=11) + rig.run(1, pcm=8, grant=True)
-    tail += rig.run(40, pcm=8) + rig.run(300, pcm=8, enabled=True, res=False)
+    tail = rig.run(1, pcm=7) + rig.run(2, pcm=11) + rig.run(1, pcm=8, grant=True)
+    tail += rig.run(40, pcm=8) + rig.run(300, pcm=8, enabled=True)
     self._assert_armed_ready_hold(rig, head)
     self.assertTrue(any(f.state[1] > 0 for f in tail))  # the grant opened the grace
     self._assert_fields(rig, head + tail, "RES hand-back")
