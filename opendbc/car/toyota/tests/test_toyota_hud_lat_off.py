@@ -432,16 +432,19 @@ class TestSteerAlertDebounce(unittest.TestCase):
 
 
 class TestToyotaFlagsSPBits(unittest.TestCase):
-  """HL-FEAT(stock-hud-lat-off): upstream took bit 32 for TSS2_SMOOTH (opendbc #440) after this fork had used
-  it for STOCK_HUD_LAT_OFF. IntFlag turns a duplicate value into a silent alias, so the two features would share
-  one bit and the HUD flag would also switch on the smooth-tune PID. Pin every member to its own bit."""
+  """HL-FEAT(stock-hud-lat-off): upstream has twice taken the bit this fork used for STOCK_HUD_LAT_OFF: 32 for
+  TSS2_SMOOTH (opendbc #440), then 64 for ENHANCED_BSM (#502). IntFlag turns a duplicate value into a silent alias,
+  so the two features would share one bit: the HUD flag would also switch on the smooth-tune PID, or the blind-spot
+  polling on 0x750. Pin every member to its own bit, and the fork's flag to a high bit far from upstream's next ones."""
 
   def test_every_flag_is_a_distinct_power_of_two(self):
     values = {name: member.value for name, member in ToyotaFlagsSP.__members__.items()}  # aliases included
     self.assertEqual(len(set(values.values())), len(values), f"duplicate flag bits: {values}")
     for name, value in values.items():
       self.assertTrue(value > 0 and value & (value - 1) == 0, f"{name} = {value} is not a single bit")
+      self.assertLess(value, 2 ** 32, f"{name} = {value} does not fit CarParamsSP.flags (UInt32)")
 
   def test_stock_hud_lat_off_keeps_its_own_bit(self):
     self.assertNotEqual(ToyotaFlagsSP.STOCK_HUD_LAT_OFF.value, ToyotaFlagsSP.TSS2_SMOOTH.value)
-    self.assertEqual(ToyotaFlagsSP.STOCK_HUD_LAT_OFF.value, 64)
+    self.assertNotEqual(ToyotaFlagsSP.STOCK_HUD_LAT_OFF.value, ToyotaFlagsSP.ENHANCED_BSM.value)
+    self.assertEqual(ToyotaFlagsSP.STOCK_HUD_LAT_OFF.value, 2 ** 23)
