@@ -149,6 +149,25 @@ class CarControlSP:
   # (sunnypilot/selfdrive/car/brake_hold_resume.py). The Toyota car controller holds back its cancel only while this is
   # set; missing or unpublished reads False, which is today's cancel
   brakeHoldReady: bool = auto_field()
+  # HL-FEAT(torque-cap): cap 1's limit state (openpilot sunnypilot/selfdrive/controls/lib/torque_cap.py), every frame. The
+  # Toyota car controller reads it for the standby trip; a missing or unpublished state reads inert, which is today
+  torqueCap: 'CarControlSP.TorqueCap' = field(default_factory=lambda: CarControlSP.TorqueCap())
+
+  class TorqueCapState(StrEnum):
+    inert = auto()  # the setting is at 1500 or not for this car: cap 1 sets nothing
+    raised = auto()  # both sides at L / 1500
+    eased = auto()  # at least one side lowered to 1.0 by the opposing driver
+    heldTune = auto()  # the setting is active but the tune is not v0 or NNLC is on: cap 1 stays at 1.0
+    endedFault = auto()  # a latch tripped this drive: both sides at 1.0 and the setting stored back to 1500
+    endedStandby = auto()
+    endedCollapse = auto()
+
+  @auto_dataclass
+  class TorqueCap:
+    state: 'CarControlSP.TorqueCapState' = field(default_factory=lambda: CarControlSP.TorqueCapState.inert)
+    limit: int = auto_field()  # L latched at this start (1500 when the setting is not active; 0 = never published)
+    left: float = auto_field()  # cap 1's left-side limit in units of 1500 (1.0 = today's limit)
+    right: float = auto_field()  # cap 1's right-side limit in units of 1500
 
   @auto_dataclass
   class Param:
@@ -179,3 +198,6 @@ class CarStateSP:
   # the panda's twin) in this update or the last BRAKE_HOLD_GRANT_PUBLISH_FRAMES - 1, with no brake press since;
   # selfdrived opens its re-engage window on it
   brakeHoldExitGrant: bool = auto_field()
+  # HL-FEAT(torque-cap): Toyota EPS_STATUS LKA_STATE as received (1 = standby, which is not a fault flag), for controlsd's
+  # standby latch and the drive analysis
+  epsLkaState: int = auto_field()

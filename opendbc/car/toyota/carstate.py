@@ -133,6 +133,8 @@ class CarState(CarStateBase, CarStateExt):
     # Check EPS LKA/LTA fault status
     ret.steerFaultTemporary = cp.vl["EPS_STATUS"]["LKA_STATE"] in TEMP_STEER_FAULTS
     ret.steerFaultPermanent = cp.vl["EPS_STATUS"]["LKA_STATE"] in PERM_STEER_FAULTS
+    # HL-FEAT(torque-cap): the raw state for controlsd's standby latch (1 = standby, not in either fault set above)
+    ret_sp.epsLkaState = int(cp.vl["EPS_STATUS"]["LKA_STATE"])
 
     if self.CP.steerControlType == SteerControlType.angle:
       ret.steerFaultTemporary = ret.steerFaultTemporary or cp.vl["EPS_STATUS"]["LTA_STATE"] in TEMP_STEER_FAULTS

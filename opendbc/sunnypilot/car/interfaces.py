@@ -27,6 +27,7 @@ from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
 from opendbc.sunnypilot.car.toyota.brake_hold import res_hand_back_supported
+from opendbc.sunnypilot.car.toyota.torque_cap import TORQUE_CAP_SHIFT, torque_cap_code, torque_cap_supported  # HL-FEAT(torque-cap)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 
@@ -212,6 +213,7 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
       CP_SP.flags |= ToyotaFlagsSP.STOCK_HUD_LAT_OFF.value
 
     _initialize_toyota_brake_hold(CP, CP_SP, params_dict)
+    _initialize_toyota_torque_cap(CP, CP_SP, params_dict)  # HL-FEAT(torque-cap)
 
 
 def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
@@ -237,3 +239,16 @@ def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParam
   if res_hand_back_supported(CP):
     CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES.value
     CP_SP.safetyParam |= ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES
+
+
+def _initialize_toyota_torque_cap(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  """HL-FEAT(torque-cap): ToyotaSteerTorqueMax, latched here at car start as a 6-bit code in CarParamsSP.safetyParam
+  bits 7-12, the one carrier the panda (cap 3), the car controller (cap 2) and controlsd (cap 1) each decode, so all three
+  hold the same limit for the whole drive. Only on the torque-steered Highlander TSS2 without SecOC (torque_cap_supported).
+  Code 0 sets nothing: the setting at 1500, any value off the 1550..3800 grid of 50, and every other car stay at today's
+  limit. Nothing else is touched: the brake-hold bits and every other flag keep their values."""
+  if not torque_cap_supported(CP):
+    return
+  code = torque_cap_code(params_dict.get("ToyotaSteerTorqueMax"))
+  if code > 0:
+    CP_SP.safetyParam |= code << TORQUE_CAP_SHIFT

@@ -7,6 +7,7 @@ import itertools
 
 from opendbc.car.toyota.values import ToyotaSafetyFlags
 from opendbc.sunnypilot.car.toyota.brake_hold import RES_PCM_FRAMES
+from opendbc.sunnypilot.car.toyota.torque_cap import torque_cap_from_safety_param  # HL-FEAT(torque-cap)
 from opendbc.sunnypilot.car.toyota.values import ToyotaSafetyFlagsSP
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -1147,6 +1148,138 @@ class TestToyotaBrakeHoldConfigs(unittest.TestCase):
     self.assertEqual([True, False], self._grants(73 | ToyotaSafetyFlags.ALT_BRAKE, BRAKE_HOLD | BRAKE_HOLD_RES,
                                                  dbc="toyota_new_mc_pt_generated"))
     self.assertEqual([True, False], self._grants(73, BRAKE_HOLD | BRAKE_HOLD_RES | ToyotaSafetyFlagsSP.UNSUPPORTED_DSU))
+
+
+# HL-FEAT(torque-cap): the steering torque limit setting, see opendbc/sunnypilot/car/toyota/torque_cap.py. toyota_init
+# latches the LKA torque limit from a code in safetyParam SP bits 7-12: 1500 + 50 * code for codes 1-46, else 1500
+TORQUE_CAP_2100 = 12 << 7  # code 12: 0x0600
+TORQUE_CAP_3800 = 46 << 7  # code 46, the highest valid one: 0x1700
+TORQUE_CAP_CODE_63 = 63 << 7  # all six bits set, an invalid code: 0x1F80
+
+
+class TestToyotaTorqueCap2100(TestToyotaSafetyTorque):
+  __test__ = True  # TestToyotaSafetyTorque is a parameterized_class template (__test__ = False)
+  SAFETY_PARAM_SP = TORQUE_CAP_2100  # the template sets no other SP bit
+  MAX_TORQUE_LOOKUP = [0], [2100]
+
+
+class TestToyotaTorqueCap3800(TestToyotaSafetyTorque):
+  __test__ = True  # TestToyotaSafetyTorque is a parameterized_class template (__test__ = False)
+  SAFETY_PARAM_SP = TORQUE_CAP_3800  # the template sets no other SP bit
+  MAX_TORQUE_LOOKUP = [0], [3800]
+
+
+class TestToyotaTorqueCapConfigs(unittest.TestCase):
+  """The limit toyota_init latches from each code, and what a code leaves alone. Like TestToyotaBrakeHoldConfigs, there is
+  no setUp: each test sets the safety mode itself."""
+
+  _grants = TestToyotaBrakeHoldConfigs._grants
+  _setup_flags = TestToyotaBrakeHoldConfigs._setup_flags
+
+  def _init(self, param_sp, param=73):
+    # in SafetyTestBase.setUp's order: the SP, the mode, then the test resets, which clear the SP while the limit stays latched
+    safety = libsafety_py.libsafety
+    safety.set_current_safety_param_sp(param_sp)
+    safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
+    safety.init_tests()
+    return safety
+
+  def _lka_tx(self, safety, packer, torque):
+    # the last command, the real time reference and the motor all at this torque: only the absolute limit can block it
+    safety.set_desired_torque_last(torque)
+    safety.set_rt_torque_last(torque)
+    safety.set_torque_meas(torque, torque)
+    return safety.safety_tx_hook(packer.make_can_msg_safety("STEERING_LKA", 0, {"STEER_TORQUE_CMD": torque, "STEER_REQUEST": 1}))
+
+  def _assert_limit(self, safety, limit, msg=None):
+    packer = CANPackerSafety("toyota_nodsu_pt_generated")
+    safety.set_controls_allowed(True)
+    for sign in (1, -1):
+      self.assertTrue(self._lka_tx(safety, packer, sign * limit), msg)
+      self.assertFalse(self._lka_tx(safety, packer, sign * (limit + 1)), msg)
+    self.assertFalse(safety.safety_redundancy_fault, msg)
+
+  def _snapshot(self, param, param_sp):
+    # all of copy A as toyota_init left it: the test resets come first, and the copy is read before any later one, because
+    # init_tests() clears fields such as alternative_experience, the SP and the MADS state, so a write that depends on the code
+    # would be gone before the compare. The latched limit and the SP itself differ by construction and are blanked out; copy B
+    # must be the same
+    ffi = libsafety_py.ffi
+    safety = libsafety_py.libsafety
+    safety.init_tests()
+    safety.set_current_safety_param_sp(param_sp)
+    safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
+    copy_a = bytearray(common.state_buffer("safety_a")[:])
+    self.assertEqual(bytes(copy_a), common.state_buffer("safety_b")[:])
+    for field, size in (("toyota_steer_max", ffi.sizeof("int")), ("current_safety_param_sp", ffi.sizeof("uint16_t"))):
+      at = ffi.offsetof("SafetyCopy", "setup") + ffi.offsetof("SafetySetup", field)
+      copy_a[at:at + size] = bytes(size)
+    return bytes(copy_a)
+
+  def test_every_code(self):
+    # all 64 codes: the limit in both redundant copies, the same L as the Python decode, and L passes while L + 1 is blocked
+    for code in range(64):
+      limit = 1500 + 50 * code if 1 <= code <= 46 else 1500
+      self.assertEqual(limit, torque_cap_from_safety_param(code << 7), code)
+      safety = self._init(code << 7)
+      self.assertEqual(limit, safety.safety_a.setup.toyota_steer_max, code)
+      self.assertEqual(limit, safety.safety_b.setup.toyota_steer_max, code)
+      self._assert_limit(safety, limit, code)
+
+  def test_codes_0_and_47_to_63_hold_1500(self):
+    for code in (0, *range(47, 64)):
+      for other_sp in (0, BRAKE_HOLD | BRAKE_HOLD_RES):
+        self._assert_limit(self._init(other_sp | (code << 7)), 1500, (code, other_sp))
+
+  def test_limit_is_the_same_at_every_speed(self):
+    # no speed lookup (dynamic_max_torque stays false): L passes and L + 1 is blocked from standstill to highway speed
+    packer = CANPackerSafety("toyota_nodsu_pt_generated")
+    for code_sp, limit in ((0, 1500), (TORQUE_CAP_2100, 2100), (TORQUE_CAP_3800, 3800)):
+      safety = self._init(code_sp)
+      for speed in (0., 1., 5., 10., 20., 30., 40.):  # m/s
+        for _ in range(common.MAX_SAMPLE_VALS):
+          speed_msg = packer.make_can_msg_safety("WHEEL_SPEEDS", 0, {f"WHEEL_SPEED_{w}": speed * 3.6 for w in ("FR", "FL", "RR", "RL")})
+          self.assertTrue(safety.safety_rx_hook(speed_msg))
+        self.assertAlmostEqual(speed, safety.get_vehicle_speed_min(), delta=0.1)
+        self._assert_limit(safety, limit, (limit, speed))
+
+  def test_reinit_never_keeps_a_stale_limit(self):
+    # every init latches its own code, lower, higher, invalid or none
+    for code_sp, limit in ((TORQUE_CAP_3800, 3800), (0, 1500), (TORQUE_CAP_2100, 2100), (TORQUE_CAP_CODE_63, 1500),
+                           (TORQUE_CAP_3800, 3800), (TORQUE_CAP_2100, 2100)):
+      self._assert_limit(self._init(code_sp), limit, code_sp)
+
+    # through another safety mode and back to Toyota without a code
+    safety = self._init(TORQUE_CAP_3800)
+    safety.set_current_safety_param_sp(0)
+    safety.set_safety_hooks(CarParams.SafetyModel.noOutput, 0)
+    self._assert_limit(self._init(0), 1500)
+
+  def test_code_changes_nothing_else(self):
+    # with a code set, init leaves all of the state and setup as without one, except the latched limit (and the SP carrying it)
+    both = BRAKE_HOLD | BRAKE_HOLD_RES
+    configs = [
+      (73, 0), (73, both), (73, BRAKE_HOLD), (73, BRAKE_HOLD_RES),
+      (73, both | ToyotaSafetyFlagsSP.UNSUPPORTED_DSU), (73, both | ToyotaSafetyFlagsSP.GAS_INTERCEPTOR),
+      (73 | ToyotaSafetyFlags.LTA, both), (73 | ToyotaSafetyFlags.ALT_BRAKE, both), (73 | ToyotaSafetyFlags.SECOC, both),
+      (73 | ToyotaSafetyFlags.STOCK_LONGITUDINAL, both | ToyotaSafetyFlagsSP.ENHANCED_BSM),
+    ]
+    for param, param_sp in configs:
+      without_code = self._snapshot(param, param_sp)
+      for code_sp in (TORQUE_CAP_2100, TORQUE_CAP_3800, TORQUE_CAP_CODE_63):
+        self.assertEqual(without_code, self._snapshot(param, param_sp | code_sp), (param, param_sp, code_sp))
+
+  def test_brake_hold_with_a_code(self):
+    # the car's own SP plus a code: the brake-hold flags and both hand-backs as before, and the code's limit
+    both = BRAKE_HOLD | BRAKE_HOLD_RES
+    for code_sp, limit in ((TORQUE_CAP_2100, 2100), (TORQUE_CAP_3800, 3800), (TORQUE_CAP_CODE_63, 1500)):
+      self.assertEqual((True, True), self._setup_flags(73, both | code_sp))
+      self.assertEqual((True, False), self._setup_flags(73, BRAKE_HOLD | code_sp))
+      self.assertEqual((False, False), self._setup_flags(73, code_sp))
+      self.assertEqual([True, True], self._grants(73, both | code_sp))
+      self.assertEqual([True, False], self._grants(73, BRAKE_HOLD | code_sp))
+      self.assertEqual([False, False], self._grants(73, code_sp))
+      self._assert_limit(self._init(both | code_sp), limit, code_sp)
 
 
 if __name__ == "__main__":
