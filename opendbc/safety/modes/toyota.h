@@ -347,7 +347,7 @@ static bool toyota_torque_over_limit(const struct sample_t *sample, const int li
 
 static bool toyota_tx_hook(const CANPacket_t *msg) {
   const TorqueSteeringLimits TOYOTA_TORQUE_STEERING_LIMITS = {
-    .max_torque = 1500,
+    .max_torque = safety_setup.toyota_steer_max,  // HL-FEAT(torque-cap): 1500 unless the torque limit setting raised it
     .max_rate_up = 15,          // ramp up slow
     .max_rate_down = 25,        // ramp down fast
     .max_torque_error = 350,    // max torque cmd in excess of motor torque
@@ -580,6 +580,14 @@ static safety_config toyota_init(uint16_t param) {
   // HL-FEAT(brake-hold): CarParamsSP.safetyParam is Int16 on the Python side, so 0x4000 is the highest usable bit
   const uint16_t TOYOTA_PARAM_SP_BRAKE_HOLD = 0x4000U;
   const uint16_t TOYOTA_PARAM_SP_BRAKE_HOLD_RES = 0x2000U;
+  // HL-FEAT(torque-cap): bits 7-12 carry the steering torque limit setting as a code. The limit is 1500 + 50 * code for
+  // codes 1-46 (1550-3800); code 0 (no setting) and codes 47-63 mean 1500, today's limit. This must decode exactly like
+  // torque_cap_from_safety_param in opendbc/sunnypilot/car/toyota/torque_cap.py
+  const uint16_t TOYOTA_PARAM_SP_TORQUE_CAP_MASK = 0x1F80U;
+  const uint16_t TOYOTA_PARAM_SP_TORQUE_CAP_SHIFT = 7U;
+  const uint16_t TOYOTA_PARAM_SP_TORQUE_CAP_CODE_MAX = 46U;
+  const int TOYOTA_TORQUE_CAP_BASE = 1500;
+  const int TOYOTA_TORQUE_CAP_STEP = 50;
 
 #ifdef ALLOW_DEBUG
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
@@ -620,6 +628,13 @@ static safety_config toyota_init(uint16_t param) {
   safety.toyota_res_edge_pcm_age = TOYOTA_RES_AGE_MAX;
   safety.toyota_hold_exit_pending = 0U;
   safety.toyota_hold_exit_pcm_left = 0U;
+
+  // HL-FEAT(torque-cap): set on every init, so a re-init never keeps a stale limit. It stays fixed until the next init
+  uint16_t torque_cap_code = (safety_setup.current_safety_param_sp & TOYOTA_PARAM_SP_TORQUE_CAP_MASK) >> TOYOTA_PARAM_SP_TORQUE_CAP_SHIFT;
+  if (torque_cap_code > TOYOTA_PARAM_SP_TORQUE_CAP_CODE_MAX) {
+    torque_cap_code = 0U;
+  }
+  safety_setup.toyota_steer_max = TOYOTA_TORQUE_CAP_BASE + (TOYOTA_TORQUE_CAP_STEP * (int)torque_cap_code);
 
   safety_config ret;
   if (safety_setup.toyota_secoc) {

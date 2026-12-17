@@ -1,3 +1,4 @@
+import copy  # HL-FEAT(torque-cap): cap 2's limiter runs on a copy of the params
 import math
 import numpy as np
 from opendbc.car import Bus, make_tester_present_msg, rate_limit, structs, ACCELERATION_DUE_TO_GRAVITY, DT_CTRL
@@ -15,6 +16,8 @@ from opendbc.can import CANPacker
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarController
 from opendbc.sunnypilot.car.toyota.gas_interceptor import GasInterceptorCarController
+from opendbc.sunnypilot.car.toyota.torque_cap import (TORQUE_CAP_BASE, TORQUE_CAP_ENDED_STATES, OpposingEase,  # HL-FEAT(torque-cap)
+                                                      torque_cap_from_safety_param)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, TSS2_SMOOTH_KI
 
 # HL-FEAT(stock-hud-lat-off): gears in which LTA could actually engage. Park/Reverse/Neutral
@@ -26,6 +29,7 @@ HUD_DRIVABLE_GEARS = (structs.CarState.GearShifter.drive, structs.CarState.GearS
 Ecu = structs.CarParams.Ecu
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 SteerControlType = structs.CarParams.SteerControlType
+TorqueCapState = structs.CarControlSP.TorqueCapState  # HL-FEAT(torque-cap)
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 
 # The up limit allows the brakes/gas to unwind quickly leaving a stop,
@@ -83,6 +87,17 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     GasInterceptorCarController.__init__(self, CP, CP_SP)
     self.params = CarControllerParams(self.CP)
+    # HL-FEAT(torque-cap): cap 2. L, latched at car start in CarParamsSP.safetyParam bits 7-12, becomes the limiter's
+    # STEER_MAX in a copy of self.params; self.params.STEER_MAX (1500) stays the scale everywhere. At code 0 steer_limits IS
+    # self.params and there is no ease, so nothing new runs: today's car controller, byte for byte
+    self.torque_cap = torque_cap_from_safety_param(self.CP_SP.safetyParam)
+    self.steer_limits = self.params
+    self.torque_cap_ease = None
+    self.torque_cap_ended = False
+    if self.torque_cap > TORQUE_CAP_BASE:
+      self.steer_limits = copy.copy(self.params)
+      self.steer_limits.STEER_MAX = self.torque_cap
+      self.torque_cap_ease = OpposingEase()
     self.last_torque = 0
     self.last_angle = 0
     self.alert_active = False
@@ -177,6 +192,25 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.brake_hold_grace_frames = max(self.brake_hold_grace_frames - 1, 0)
     return keep
 
+  def update_torque_cap(self, new_torque: int, CC_SP, CS) -> tuple[int, bool]:
+    """HL-FEAT(torque-cap): cap 2's clip of the request (still scaled by 1500), only while the setting is raised. Each side's
+    ceiling is L, or 1500 on a side the driver opposes (the shared OpposingEase on carState.steeringTorque, as cap 1 runs
+    it), or 1500 on both sides for the rest of the drive from the first frame controlsd's limit state reads an ended state.
+    The clip comes before the limiter, so a lowered side falls at STEER_DELTA_DOWN per frame. Returns the clipped request
+    and whether this is the standby trip's frame (the first ended frame, when it is endedStandby), which goes out with the
+    request off at torque 0. Nothing here raises a ceiling: a missing or inert state leaves L."""
+    standby_frame = False
+    state = CC_SP.torqueCap.state
+    if not self.torque_cap_ended and state in TORQUE_CAP_ENDED_STATES:
+      self.torque_cap_ended = True
+      standby_frame = state == TorqueCapState.endedStandby
+    self.torque_cap_ease.update(CS.out.steeringTorque)
+    if self.torque_cap_ended:
+      left, right = TORQUE_CAP_BASE, TORQUE_CAP_BASE
+    else:
+      left, right = self.torque_cap_ease.ceilings(self.torque_cap)
+    return min(max(new_torque, -right), left), standby_frame
+
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
     stopping = actuators.longControlState == LongCtrlState.stopping
@@ -213,7 +247,10 @@ class CarController(CarControllerBase, GasInterceptorCarController):
 
     # *** steer torque ***
     new_torque = int(round(actuators.torque * self.params.STEER_MAX))
-    apply_torque = apply_meas_steer_torque_limits(new_torque, self.last_torque, CS.out.steeringTorqueEps, self.params)
+    torque_cap_standby_frame = False
+    if self.torque_cap_ease is not None:  # HL-FEAT(torque-cap): the per-side ceilings, only while raised
+      new_torque, torque_cap_standby_frame = self.update_torque_cap(new_torque, CC_SP, CS)
+    apply_torque = apply_meas_steer_torque_limits(new_torque, self.last_torque, CS.out.steeringTorqueEps, self.steer_limits)
 
     # >100 degree/sec steering fault prevention
     self.steer_rate_counter, apply_steer_req = common_fault_avoidance(abs(CS.out.steeringRateDeg) >= MAX_STEER_RATE, lat_active,
@@ -221,6 +258,12 @@ class CarController(CarControllerBase, GasInterceptorCarController):
 
     if not lat_active:
       apply_torque = 0
+
+    # HL-FEAT(torque-cap): the EPS went to standby under a raised command: this frame goes out with the request off at
+    # torque 0, and the command restarts from 0 under 1500 (in standby the EPS applies no LKA torque, so there is no kick)
+    if torque_cap_standby_frame:
+      apply_torque = 0
+      apply_steer_req = False
 
     # *** steer angle ***
     if self.CP.steerControlType == SteerControlType.angle:

@@ -421,6 +421,7 @@ typedef struct {
   bool toyota_lta;
   bool toyota_enhanced_bsm;
   int toyota_dbc_eps_torque_factor;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
+  int toyota_steer_max;               // HL-FEAT(torque-cap): the LKA torque limit, latched by toyota_init from SP bits 7-12
   bool toyota_brake_hold;             // HL-FEAT(brake-hold): accelerator hand-back from the PCM standstill hold
   bool toyota_brake_hold_res;         // HL-FEAT(brake-hold): RES hand-back as well
 
