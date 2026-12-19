@@ -201,3 +201,17 @@ class CarStateSP:
   # HL-FEAT(torque-cap): Toyota EPS_STATUS LKA_STATE as received (1 = standby, which is not a fault flag), for controlsd's
   # standby latch and the drive analysis
   epsLkaState: int = auto_field()
+  # HL-FEAT(low-set-speed): Toyota 0x361 (DBC CLUTCH) byte0 bit4 SET/- and bit5 RES/+ as received: the cruise computer's own
+  # report of the lever (it also carries main-on and cruise-active), no checksum or counter, ~15.5 Hz. Filled only while
+  # Cruise Below 18 is latched on (False otherwise, and 0.3 s after the last 0x361 frame)
+  cruiseLeverMinus: bool = auto_field()
+  cruiseLeverPlus: bool = auto_field()
+  # HL-FEAT(low-set-speed): the comma's own cruise ceiling while it holds a speed below the car's lowest set speed: as the true
+  # speed (m/s, like cruiseState.speed) and as the number to show (m/s in the dash's units, like cruiseState.speedCluster).
+  # Both are 0 unless a low speed is held with the car's cruise active
+  cruiseLowSpeed: float = auto_field()
+  cruiseLowSpeedCluster: float = auto_field()
+  # HL-FEAT(low-set-speed): the comma's own "-" press after a driver "+" (opendbc/sunnypilot/car/toyota/low_set_speed.py
+  # MinusPress): 0 idle, 1 waiting for the lever, 2 pressing, 3 watching the dash, 4 it worked, 5 no effect: off for the
+  # rest of the drive
+  cruiseLowMinusPress: int = auto_field()
