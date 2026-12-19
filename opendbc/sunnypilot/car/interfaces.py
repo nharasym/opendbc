@@ -27,6 +27,7 @@ from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
 from opendbc.sunnypilot.car.toyota.brake_hold import res_hand_back_supported
+from opendbc.sunnypilot.car.toyota.low_set_speed import FLOOR_DEFAULT_MPH, MEASURED_CAR, flags_floor_code  # HL-FEAT(low-set-speed)
 from opendbc.sunnypilot.car.toyota.torque_cap import TORQUE_CAP_SHIFT, torque_cap_code, torque_cap_supported  # HL-FEAT(torque-cap)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
@@ -214,6 +215,7 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
 
     _initialize_toyota_brake_hold(CP, CP_SP, params_dict)
     _initialize_toyota_torque_cap(CP, CP_SP, params_dict)  # HL-FEAT(torque-cap)
+    _initialize_toyota_low_set_speed(CP, CP_SP, params_dict)  # HL-FEAT(low-set-speed)
 
 
 def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
@@ -239,6 +241,39 @@ def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParam
   if res_hand_back_supported(CP):
     CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES.value
     CP_SP.safetyParam |= ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES
+
+
+def _low_set_speed_param(params_dict: dict[str, str], key: str, default: int = 0) -> int:
+  """HL-FEAT(low-set-speed): a stored value that is missing or not a number reads as the default."""
+  try:
+    return int(params_dict.get(key, default))
+  except (TypeError, ValueError, OverflowError):
+    return default
+
+
+def _initialize_toyota_low_set_speed(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  """HL-FEAT(low-set-speed): ToyotaLowSetSpeed ("Cruise Below 18"), latched here at car start together with its floor
+  setting (a 4-bit code in CarParamsSP.flags bits 24-27) for the carstate, so the rule is fixed for the whole drive. Only
+  where the car's lever and set speed were measured: the Highlander TSS2 hybrid (MEASURED_CAR) with openpilot longitudinal
+  under the PCM's own cruise, no SecOC, no gas interceptor. Every other car stays as it is with the switch on.
+  ToyotaLowSetSpeedMinusPress, the comma's own "-" press, is latched only on top of that, for the car controller and
+  (through safetyParam) the panda, and only with the panda's plain torque RX set, the one that carries the 0x361 check
+  (res_hand_back_supported: no LTA, no alt brake, no DSU-less car)."""
+  if _low_set_speed_param(params_dict, "ToyotaLowSetSpeed") != 1:
+    return
+  if CP.carFingerprint != MEASURED_CAR:
+    return
+  if not (CP.openpilotLongitudinalControl and CP.pcmCruise and CP.flags & ToyotaFlags.TSS2 and CP.flags & ToyotaFlags.HYBRID):
+    return
+  if CP.flags & ToyotaFlags.SECOC or CP_SP.enableGasInterceptor:
+    return
+
+  floor = _low_set_speed_param(params_dict, "ToyotaLowSetSpeedFloor", FLOOR_DEFAULT_MPH)
+  CP_SP.flags |= ToyotaFlagsSP.LOW_SET_SPEED.value | flags_floor_code(floor)
+
+  if _low_set_speed_param(params_dict, "ToyotaLowSetSpeedMinusPress") == 1 and res_hand_back_supported(CP):
+    CP_SP.flags |= ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS.value
+    CP_SP.safetyParam |= ToyotaSafetyFlagsSP.LEVER_MINUS
 
 
 def _initialize_toyota_torque_cap(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:

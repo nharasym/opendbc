@@ -22,6 +22,9 @@ class CarInterface(CarInterfaceBase):
     # HL-FEAT(brake-hold): the hand-back twin reads this update's raw frames in arrival order, as the panda does
     if self.CS.brake_hold:
       self.CS.brake_hold_feed(can_packets)
+    # HL-FEAT(low-set-speed): the same for the lever rule, which needs every 0x361 sample and the latest whole frame
+    if self.CS.low_set_speed is not None:
+      self.CS.low_set_speed_feed(can_packets)
     return super().update(can_packets)
 
   @staticmethod
