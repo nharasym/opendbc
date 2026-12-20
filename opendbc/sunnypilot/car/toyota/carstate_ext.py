@@ -16,6 +16,7 @@ from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_PUBLISH_FR
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarState
 from opendbc.sunnypilot.car.toyota.low_set_speed import LowSetSpeed, floor_from_flags  # HL-FEAT(low-set-speed)
 from opendbc.sunnypilot.car.toyota.road_sign import RoadSign  # HL-FEAT(stop-sign)
+from opendbc.sunnypilot.car.toyota.slip_pause import SlipPause, slip_pause_supported  # HL-FEAT(slip-pause)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
 
 TRAFFIC_SIGNAL_MAP = {
@@ -58,6 +59,10 @@ class CarStateExt:
 
     # HL-FEAT(stop-sign): the camera's own stop-sign report (0x36D, raw frames), on the measured car only; read-only
     self.road_sign: RoadSign | None = RoadSign() if CP.carFingerprint == CAR.TOYOTA_HIGHLANDER_TSS2 else None
+
+    # HL-FEAT(slip-pause): the slip indicator rule, one per drive, on the measured car only. Not latched at car start: its
+    # setting may change while driving, so card writes it to the rule's `enabled` (off until card does)
+    self.slip_pause: SlipPause | None = SlipPause() if slip_pause_supported(CP) else None
 
     """Initialize traffic signal variables"""
     self._tsgn1 = None
@@ -202,6 +207,16 @@ class CarStateExt:
     ret_sp.cruiseLowSpeed, ret_sp.cruiseLowSpeedCluster = rule.low_speed, rule.low_speed_cluster
     ret_sp.cruiseLowDash = rule.dash_show
 
+  def update_slip_pause(self, ret: structs.CarState, ret_sp: structs.CarStateSP, cp: CANParser) -> None:
+    """HL-FEAT(slip-pause): one update of the rule. vl_all holds the samples of this update only (none on most: 0x3B7 comes
+    at about 3.3 Hz), which is how the rule tells a held value from a fresh one. The raw values are published whatever the
+    setting; slipPause and slipCancel are False with it off."""
+    rule = self.slip_pause
+    rule.update(cp.vl_all["ESP_CONTROL"]["SLIP_LAMP"], cp.vl["BRAKE_MODULE"]["VSC_ACTIVE"] != 0,
+                cp.vl["BRAKE_MODULE"]["ABS_ACTIVE"] != 0, ret.vEgo, ret.gasPressed)
+    ret_sp.slipLamp, ret_sp.slipVscBit, ret_sp.slipAbsBit = rule.lamp_raw, rule.vsc_bit, rule.abs_bit
+    ret_sp.slipPause, ret_sp.slipCancel = rule.pause, rule.cancel
+
   def update_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -215,6 +230,9 @@ class CarStateExt:
     if self.road_sign is not None:  # HL-FEAT(stop-sign)
       self.road_sign.update()
       ret_sp.stopSignCam, ret_sp.roadSignCode = self.road_sign.stop_sign, self.road_sign.code
+
+    if self.slip_pause is not None:  # HL-FEAT(slip-pause)
+      self.update_slip_pause(ret, ret_sp, cp)
 
     if self.CP_SP.flags & ToyotaFlagsSP.SMART_DSU:
       self.acc_type = 1

@@ -219,3 +219,14 @@ class CarStateSP:
   # opendbc/sunnypilot/car/toyota/road_sign.py), and that byte as received while fresh (0 otherwise), for the logs
   stopSignCam: bool = auto_field()
   roadSignCode: int = auto_field()
+  # HL-FEAT(slip-pause): the car's slip indicator rule (opendbc/sunnypilot/car/toyota/slip_pause.py), filled on the measured
+  # car only. As received, on every drive whatever the SlipPause setting: the 3-bit slip indicator value of 0x3B7 (0 = light
+  # off, and 0 once that message is stale) and the two reference bits of 0x226 (bit 36 "stability control active", bit 59
+  # "ABS active": both unproven on this car)
+  slipLamp: int = auto_field()
+  slipVscBit: bool = auto_field()
+  slipAbsBit: bool = auto_field()
+  # HL-FEAT(slip-pause): the rule's two results, False with the SlipPause setting off: controlsd stops steering while
+  # slipPause, the Toyota car controller asks the car to cancel cruise while slipCancel, selfdrived shows the alerts
+  slipPause: bool = auto_field()
+  slipCancel: bool = auto_field()

@@ -227,7 +227,14 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     # frames). This path only silences the chime; it has no bearing on lateral behavior.
     self.brake_clear_frames = 0 if CS.out.brakePressed else min(self.brake_clear_frames + 1, BRAKE_CLEAR_MIN_FRAMES + 1)
     brake_hold_keep = self.update_brake_hold(CC, CC_SP, CS) if self.brake_hold else False  # HL-FEAT(brake-hold)
-    pcm_cancel_cmd = self.cancel_after_delay(CC.cruiseControl.cancel and self.brake_clear_frames > BRAKE_CLEAR_MIN_FRAMES
+    # HL-FEAT(slip-pause): the slip indicator rule (opendbc/sunnypilot/car/toyota/slip_pause.py) is told what openpilot asks
+    # for (read only: the acceleration request is never changed), and its cancel joins the cancel request ahead of the
+    # same brake gate and delay as every other cancel. None on every car but the measured one, False with the setting off
+    slip_cancel = False
+    if CS.slip_pause is not None:
+      CS.slip_pause.control(CC.longActive, actuators.accel)
+      slip_cancel = CS.slip_pause.cancel
+    pcm_cancel_cmd = self.cancel_after_delay((CC.cruiseControl.cancel or slip_cancel) and self.brake_clear_frames > BRAKE_CLEAR_MIN_FRAMES
                                              and not brake_hold_keep, CRUISE_CANCEL_DELAY_FRAMES)
     lat_active = CC.latActive and abs(CS.out.steeringTorque) < MAX_USER_TORQUE
 
