@@ -215,3 +215,7 @@ class CarStateSP:
   # stands (opendbc/sunnypilot/car/toyota/low_set_speed.py, THE DASH NUMBER; the car controller sends exactly this one).
   # 0 unless the dash switch is latched on. (cruiseLowMinusPress, the r90 "-" press, was removed in r93)
   cruiseLowDash: int = auto_field()
+  # HL-FEAT(stop-sign): the car camera reports a stop sign (0x36D byte 3 == 0x71, frame under 2.5 s old;
+  # opendbc/sunnypilot/car/toyota/road_sign.py), and that byte as received while fresh (0 otherwise), for the logs
+  stopSignCam: bool = auto_field()
+  roadSignCode: int = auto_field()

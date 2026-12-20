@@ -25,6 +25,9 @@ class CarInterface(CarInterfaceBase):
     # HL-FEAT(low-set-speed): the same for the lever rule, which needs every 0x361 sample and the latest whole frame
     if self.CS.low_set_speed is not None:
       self.CS.low_set_speed_feed(can_packets)
+    # HL-FEAT(stop-sign): the camera's stop-sign report, raw 0x36D frames (read-only)
+    if self.CS.road_sign is not None:
+      self.CS.road_sign_feed(can_packets)
     return super().update(can_packets)
 
   @staticmethod
