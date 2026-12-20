@@ -58,6 +58,11 @@ CRUISE_CANCEL_DELAY_FRAMES = 20
 # the PCM can keep CRUISE_ACTIVE up to ~1.5s after a brake press (hybrid brake blending),
 # so a force-cancel is only allowed after this much brake-free time
 BRAKE_CLEAR_MIN_FRAMES = 150
+# switching the cruise main switch off ends the cruise inside the PCM, which can keep CRUISE_ACTIVE for a while after
+# it (measured: 9-51 ms in 11 of 12 logged cases; 510 ms once, where the force-cancel and its chime went out from
+# 230 ms on, so the PCM's own time in that case is only known to be 230 ms or more), so while the main switch is off a
+# force-cancel is only allowed this long after it went off
+MAIN_OFF_CLEAR_MIN_FRAMES = 150
 
 # HL-FEAT(brake-hold): after a granted exit from the PCM's standstill hold, keep the cancel back this long (and only while
 # selfdrived's CarControlSP.brakeHoldReady stays set) for selfdrived's 0.5 s re-engage window. If openpilot does not come
@@ -115,6 +120,9 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.distance_button = 0
     # start clear: no recent brake at init, so openpilot-initiated cancels are not gated at boot
     self.brake_clear_frames = BRAKE_CLEAR_MIN_FRAMES + 1
+    # start clear: the main switch has not gone off since init
+    self.main_off_frames = MAIN_OFF_CLEAR_MIN_FRAMES + 1
+    self.main_on_prev = False
 
     # HL-FEAT(brake-hold): see update_brake_hold
     self.brake_hold = bool(self.CP_SP.flags & ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD)
@@ -226,6 +234,12 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     # The delay below covers short non-brake transients (stalk presses assert cancel for 1-3
     # frames). This path only silences the chime; it has no bearing on lateral behavior.
     self.brake_clear_frames = 0 if CS.out.brakePressed else min(self.brake_clear_frames + 1, BRAKE_CLEAR_MIN_FRAMES + 1)
+    # Nor while the main switch is off and went off less than MAIN_OFF_CLEAR_MIN_FRAMES ago: the PCM is ending the
+    # cruise itself. With the main switch on again, or after that time, the cancel is today's.
+    main_on = bool(CS.out.cruiseState.available)
+    self.main_off_frames = 0 if (self.main_on_prev and not main_on) else min(self.main_off_frames + 1, MAIN_OFF_CLEAR_MIN_FRAMES + 1)
+    self.main_on_prev = main_on
+    main_off_wait = not main_on and self.main_off_frames <= MAIN_OFF_CLEAR_MIN_FRAMES
     brake_hold_keep = self.update_brake_hold(CC, CC_SP, CS) if self.brake_hold else False  # HL-FEAT(brake-hold)
     # HL-FEAT(slip-pause): the slip indicator rule (opendbc/sunnypilot/car/toyota/slip_pause.py) is told what openpilot asks
     # for (read only: the acceleration request is never changed), and its cancel joins the cancel request ahead of the
@@ -235,7 +249,7 @@ class CarController(CarControllerBase, GasInterceptorCarController):
       CS.slip_pause.control(CC.longActive, actuators.accel)
       slip_cancel = CS.slip_pause.cancel
     pcm_cancel_cmd = self.cancel_after_delay((CC.cruiseControl.cancel or slip_cancel) and self.brake_clear_frames > BRAKE_CLEAR_MIN_FRAMES
-                                             and not brake_hold_keep, CRUISE_CANCEL_DELAY_FRAMES)
+                                             and not main_off_wait and not brake_hold_keep, CRUISE_CANCEL_DELAY_FRAMES)
     lat_active = CC.latActive and abs(CS.out.steeringTorque) < MAX_USER_TORQUE
 
     if len(CC.orientationNED) == 3:
