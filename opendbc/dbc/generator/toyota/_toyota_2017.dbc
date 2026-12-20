@@ -226,6 +226,7 @@ BO_ 944 AIR_CONDITIONER_2: 8 XXX
 BO_ 951 ESP_CONTROL: 8 ESP
  SG_ TC_DISABLED : 13|1@0+ (1,0) [0|1] "" XXX
  SG_ VSC_DISABLED : 12|2@0+ (1,0) [0|1] "" XXX
+ SG_ SLIP_LAMP : 10|3@0+ (1,0) [0|7] "" XXX
  SG_ BRAKE_LIGHTS_ACC : 18|1@0+ (1,0) [0|1] "" XXX
  SG_ BRAKE_HOLD_ENABLED : 33|1@1+ (1,0) [0|1] "" XXX
  SG_ BRAKE_HOLD_ACTIVE : 36|1@0+ (1,0) [0|1] "" XXX
@@ -529,6 +530,7 @@ CM_ SG_ 1553 ODOMETER "Unit is dependent upon units signal";
 CM_ SG_ 1592 LOCK_STATUS_CHANGED "1 on rising edge of lock/unlocking";
 CM_ SG_ 1592 LOCK_STATUS "The next 3 bits always seem to follow this signal.";
 CM_ SG_ 1592 LOCKED_VIA_KEYFOB "1 for as long as car is locked with key fob or door handle touch";
+CM_ SG_ 951 SLIP_LAMP "HL-FEAT(slip-pause): the dash slip indicator light (reference name SLP_WL), 0 = off; only the value 4 has been seen while it is lit";
 
 VAL_ 295 GEAR 0 "P" 1 "R" 2 "N" 3 "D" 4 "B";
 VAL_ 467 LOW_SPEED_LOCKOUT 2 "low speed locked" 1 "ok";
