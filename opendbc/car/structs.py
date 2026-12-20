@@ -206,12 +206,12 @@ class CarStateSP:
   # Cruise Below 18 is latched on (False otherwise, and 0.3 s after the last 0x361 frame)
   cruiseLeverMinus: bool = auto_field()
   cruiseLeverPlus: bool = auto_field()
-  # HL-FEAT(low-set-speed): the comma's own cruise ceiling while it holds a speed below the car's lowest set speed: as the true
-  # speed (m/s, like cruiseState.speed) and as the number to show (m/s in the dash's units, like cruiseState.speedCluster).
-  # Both are 0 unless a low speed is held with the car's cruise active
+  # HL-FEAT(low-set-speed): the comma's own cruise ceiling while it holds a speed under the car's own number (below 18 mph,
+  # and since r93 above it too): as the true speed (m/s, like cruiseState.speed) and as the number to show (m/s in the
+  # dash's units, like cruiseState.speedCluster). Both are 0 unless a low speed is held with the car's cruise active
   cruiseLowSpeed: float = auto_field()
   cruiseLowSpeedCluster: float = auto_field()
-  # HL-FEAT(low-set-speed): the comma's own "-" press after a driver "+" (opendbc/sunnypilot/car/toyota/low_set_speed.py
-  # MinusPress): 0 idle, 1 waiting for the lever, 2 pressing, 3 watching the dash, 4 it worked, 5 no effect: off for the
-  # rest of the drive
-  cruiseLowMinusPress: int = auto_field()
+  # HL-FEAT(low-set-speed): the number the comma shows on the dash in this update, whole mph, 0 = the car's own number
+  # stands (opendbc/sunnypilot/car/toyota/low_set_speed.py, THE DASH NUMBER; the car controller sends exactly this one).
+  # 0 unless the dash switch is latched on. (cruiseLowMinusPress, the r90 "-" press, was removed in r93)
+  cruiseLowDash: int = auto_field()

@@ -26,7 +26,7 @@ class ToyotaFlagsSP(IntFlag):
   # HL-FEAT(low-set-speed): high bits again, see low_set_speed.py. Bits 24-27 above them carry the floor setting as a code
   # and are not members (low_set_speed.FLOOR_FLAGS_MASK): a member is a single bit
   LOW_SET_SPEED = 2 ** 19              # the comma's own cruise ceiling below the car's lowest set speed
-  LOW_SET_SPEED_MINUS_PRESS = 2 ** 18  # the comma's own "-" press after a "+" (only together with LOW_SET_SPEED)
+  LOW_SET_SPEED_DASH = 2 ** 18         # the dash shows the comma's number (only together with LOW_SET_SPEED)
 
 
 # kiBP, kiV for the PCM accel PID with TSS2_SMOOTH
@@ -42,5 +42,6 @@ class ToyotaSafetyFlagsSP:
   # start: 0x4000 is the highest usable bit. The RES path has its own bit so it can be switched off on its own.
   STANDSTILL_BRAKE_HOLD = 0x4000
   STANDSTILL_BRAKE_HOLD_RES = 0x2000
-  # HL-FEAT(low-set-speed): the panda lets the comma send the car's own 0x361 frame back with only "-" added
-  LEVER_MINUS = 0x40
+  # HL-FEAT(low-set-speed): the panda lets the comma send the car's own 0x399 frame back with only the dash number lowered
+  # (0x40 was the r90 "-" press on 0x361, removed in r93)
+  DASH_SPEED = 0x40

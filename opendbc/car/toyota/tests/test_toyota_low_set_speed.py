@@ -1,11 +1,12 @@
 """HL-FEAT(low-set-speed): "Cruise Below 18". The rule (opendbc/sunnypilot/car/toyota/low_set_speed.py) on the lever and
 dash sequences measured on the car, the car-start latch, the real carstate from frames to CarStateSP, and the car
-controller's one frame for the comma's own "-" press.
+controller's one frame for the comma's number on the dash (0x399).
 
 The rule tests drive it the way the carstate does: one update every 10 ms and a 0x361 frame every sixth update (the car
 sends one every 64.5 ms). The car's own answers (its dash number, its cruise state) are written out in each test, because
 the rule is about how it reads them.
 """
+import random
 import unittest
 
 from opendbc.can import CANPacker
@@ -16,15 +17,16 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.toyota.values import DBC, ToyotaFlags, ToyotaSafetyFlags
 from opendbc.sunnypilot.car.interfaces import _initialize_toyota_low_set_speed, setup_interfaces
 from opendbc.sunnypilot.car.toyota import low_set_speed as lss
-from opendbc.sunnypilot.car.toyota.low_set_speed import LeverPulse, LowSetSpeed, MinusPress
+from opendbc.sunnypilot.car.toyota.low_set_speed import LeverPulse, LowSetSpeed
 from opendbc.sunnypilot.car.toyota.torque_cap import TORQUE_CAP_MASK
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 CAR = "TOYOTA_HIGHLANDER_TSS2"
 FINGERPRINT = {i: {} for i in range(7)}
 FRAME_EVERY = 6  # updates between two 0x361 frames in these tests
-ON = {"ToyotaLowSetSpeed": True, "ToyotaLowSetSpeedFloor": 5, "ToyotaLowSetSpeedMinusPress": False}
-ON_PRESS = {"ToyotaLowSetSpeed": True, "ToyotaLowSetSpeedFloor": 5, "ToyotaLowSetSpeedMinusPress": True}
+ON = {"ToyotaLowSetSpeed": True, "ToyotaLowSetSpeedFloor": 5, "ToyotaLowSetSpeedDash": False}
+ON_DASH = {"ToyotaLowSetSpeed": True, "ToyotaLowSetSpeedFloor": 5, "ToyotaLowSetSpeedDash": True}
+SM_EVERY = 100  # updates between two 0x399 frames of the car's in these tests (it sends one every 1.02 s, and on a change)
 
 
 def true_ms(dash_mph: float) -> float:
@@ -37,11 +39,17 @@ def lever_frame(main=True, active=True, minus=False, plus=False, tail=(0x2A, 0x0
   return bytes((0x80 | (0x04 if main else 0) | (0x02 if active else 0) | (0x10 if minus else 0) | (0x20 if plus else 0), *tail))
 
 
+def sm_frame(number=25, main=True, state=6, lines=3, fault=False, b0_rest=0x00, b2=0x00, tail=bytes(4)) -> bytes:
+  """A 0x399 PCM_CRUISE_SM frame as the car sends it: byte0 bit4 MAIN_ON, byte1 CRUISE_CONTROL_STATE (low nibble),
+  DISTANCE_LINES (bits 5-6) and TEMP_ACC_FAULTED (bit 7), byte3 UI_SET_SPEED. 0x10 0x66 is main on, active, three lines."""
+  return bytes((b0_rest | (0x10 if main else 0), state | (lines << 5) | (0x80 if fault else 0), b2, number)) + bytes(tail)
+
+
 class Rig:
   """One LowSetSpeed and the car around it. Not a test case: the tests hold one each."""
 
-  def __init__(self, floor=5, minus_press=False, active=True, dash=18):
-    self.rule = LowSetSpeed(floor, minus_press)
+  def __init__(self, floor=5, dash_shown=False, active=True, dash=18):
+    self.rule = LowSetSpeed(floor, dash_shown)
     self.main = True      # cruise main
     self.active = active  # CRUISE_ACTIVE
     self.state = 8        # CRUISE_STATE
@@ -52,19 +60,34 @@ class Rig:
     self.minus = False    # the lever as the car reports it
     self.plus = False
     self.frames = True    # the car sends 0x361
+    self.sm = True        # the car sends 0x399 (every SM_EVERY updates and on a change of what it says)
+    self.sm_state = None  # its CRUISE_CONTROL_STATE: None = as the cruise is (6 active, 2 armed, 0 main off)
+    self._sm_last = b""
     self.t = 0
-    self.sends = 0        # updates in which the rule asked the car controller to send
+    self.shown: list[int] = []  # dash_show in every update
     self.samples(10)
+
+  def sm_now(self) -> bytes:
+    state = self.sm_state if self.sm_state is not None else (6 if self.active else 2) if self.main else 0
+    return sm_frame(self.dash if self.dash is not None else 40, self.main, state)
 
   def step(self, n=1) -> None:
     for _ in range(n):
       packets = []
       if self.frames and self.t % FRAME_EVERY == 0:
         packets = [(self.t, [(lss.LEVER_ADDR, lever_frame(self.main, self.active, self.minus, self.plus), lss.LEVER_BUS)])]
+      sm = self.sm_now()
+      if self.sm and (self.t % SM_EVERY == 0 or sm != self._sm_last):
+        packets.append((self.t, [(lss.SM_ADDR, sm, lss.SM_BUS)]))
+        self._sm_last = sm
       self.rule.feed_frames(packets)
       self.rule.update(self.main, self.active, self.state, self.dash, self.v_ego, self.standstill, self.gas)
-      self.sends += int(self.rule.send_minus)
+      self.shown.append(self.rule.dash_show)
+      self.after_update()
       self.t += 1
+
+  def after_update(self) -> None:
+    """Called after every update: a subclass checks what the rule holds there."""
 
   def samples(self, n=1) -> None:
     self.step(n * FRAME_EVERY)
@@ -126,9 +149,9 @@ def build_interface(params=None, car=CAR, hybrid=True, flags_sp=0):
 class TestLowSetSpeedNumbers(unittest.TestCase):
   def test_flag_bits(self):
     self.assertEqual(2 ** 19, ToyotaFlagsSP.LOW_SET_SPEED.value)
-    self.assertEqual(2 ** 18, ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS.value)
-    self.assertEqual(0x40, ToyotaSafetyFlagsSP.LEVER_MINUS)
-    self.assertEqual(0, ToyotaSafetyFlagsSP.LEVER_MINUS & TORQUE_CAP_MASK)
+    self.assertEqual(2 ** 18, ToyotaFlagsSP.LOW_SET_SPEED_DASH.value)
+    self.assertEqual(0x40, ToyotaSafetyFlagsSP.DASH_SPEED)
+    self.assertEqual(0, ToyotaSafetyFlagsSP.DASH_SPEED & TORQUE_CAP_MASK)
 
   def test_floor_bits_are_clear_of_every_flag(self):
     self.assertEqual(0xF << 24, lss.FLOOR_FLAGS_MASK)
@@ -143,7 +166,7 @@ class TestLowSetSpeedNumbers(unittest.TestCase):
     for floor in range(5, 18):
       code = lss.flags_floor_code(floor)
       self.assertEqual(code, code & lss.FLOOR_FLAGS_MASK)
-      self.assertEqual(floor, lss.floor_from_flags(code | ToyotaFlagsSP.LOW_SET_SPEED.value | ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS.value))
+      self.assertEqual(floor, lss.floor_from_flags(code | ToyotaFlagsSP.LOW_SET_SPEED.value | ToyotaFlagsSP.LOW_SET_SPEED_DASH.value))
 
   def test_floor_code_out_of_range(self):
     self.assertEqual(lss.flags_floor_code(5), lss.flags_floor_code(0))
@@ -178,37 +201,14 @@ class TestLowSetSpeedNumbers(unittest.TestCase):
     self.assertEqual(lss.DASH_MAX_MPH, lss.dash_number(float("inf")))
     self.assertEqual(lss.DASH_MAX_MPH, lss.dash_number(500.))
 
-  def test_minus_frame(self):
-    car = lever_frame()
-    self.assertEqual(0x86, car[0])
-    sent = lss.minus_frame(car)
-    self.assertEqual(0x96, sent[0])
-    self.assertEqual(car[1:], sent[1:])
-    self.assertEqual(lever_frame(minus=True), sent)  # exactly what the car sends for "-" with the cruise active
-
-  def test_minus_frame_only_for_the_plain_active_frame(self):
-    self.assertIsNone(lss.minus_frame(lever_frame(active=False)))              # 0x84 main on, cruise off: SET would engage
-    self.assertIsNone(lss.minus_frame(lever_frame(main=False, active=False)))  # 0x80
-    self.assertIsNone(lss.minus_frame(lever_frame(minus=True)))                # 0x96 the driver's own "-"
-    self.assertIsNone(lss.minus_frame(lever_frame(plus=True)))                 # 0xa6
-    for byte0 in (0x8E, 0x87, 0x06, 0xC6, 0x82, 0x00, 0xFF):                   # bit3, reverse, bit7 clear, bit6, main off
-      self.assertIsNone(lss.minus_frame(bytes((byte0,)) + lever_frame()[1:]), hex(byte0))
-    self.assertIsNone(lss.minus_frame(lever_frame()[:7]))
-    self.assertIsNone(lss.minus_frame(lever_frame() + b"\x00"))
-    self.assertIsNone(lss.minus_frame(b""))
-
-  def test_every_byte0_but_one_is_refused(self):
-    allowed = [byte0 for byte0 in range(256) if lss.minus_frame(bytes((byte0,)) + bytes(7)) is not None]
-    self.assertEqual([0x86], allowed)
-
   def test_timing_constants(self):
     # in the logs a single click is 7 or 8 samples: it must stay one step, and one clear sample ends a pulse
     self.assertGreater(lss.REPEAT_START_SAMPLES, 8)
     self.assertEqual((2, 1, 10, 4), (lss.PRESS_SAMPLES, lss.RELEASE_SAMPLES, lss.REPEAT_START_SAMPLES, lss.REPEAT_EVERY_SAMPLES))
-    # the comma's own press is a click: shorter than the car's hold threshold (0.55 s), judged within 1.5 s
-    self.assertLess(lss.MINUS_PRESS_FRAMES, 55)
-    self.assertGreater(lss.MINUS_PRESS_WATCH_FRAMES, lss.MINUS_PRESS_FRAMES + 100)
-    self.assertEqual(2, lss.MINUS_PRESS_SEND_AGE)  # three sends per frame of the car: the panda allows no more
+    # the dash number: 20 Hz from a car's frame no older than 1.2 s (it comes every 1.02-1.03 s), within the panda's 30
+    # sends per frame of the car's (1.5 s at 20 Hz)
+    self.assertEqual((5, 120, 30), (lss.DASH_SEND_EVERY, lss.DASH_FRAME_MAX_AGE, lss.DASH_SENDS_PER_FRAME))
+    self.assertLess(lss.DASH_FRAME_MAX_AGE // lss.DASH_SEND_EVERY + 1, lss.DASH_SENDS_PER_FRAME)
     # a lever sample may follow what its press caused: by two updates in the logs, and by a lost 0x361 frame more
     self.assertEqual(15, lss.LEVER_LATE_FRAMES)
     self.assertLess(lss.LEVER_LATE_FRAMES, lss.ENGAGE_SETTLE_FRAMES)  # the wait after an engage ends before the car's number counts
@@ -219,10 +219,6 @@ class TestLowSetSpeedNumbers(unittest.TestCase):
     # go after 0.3 s without a 0x361 frame (the car's longest gap is 0.14 s)
     self.assertEqual(20, lss.ENGAGE_SETTLE_FRAMES)
     self.assertEqual(30, lss.LEVER_TIMEOUT_FRAMES)
-    # the comma's own press: 0.3 s after the driver's "+", given up after 2 s of a "+" that does not end, a 0.3 s press,
-    # judged 1.5 s from its start, and a driver's "-" ignored until 0.3 s after it
-    self.assertEqual((30, 200, 30, 150, 30), (lss.MINUS_PRESS_SETTLE_FRAMES, lss.MINUS_PRESS_WAIT_FRAMES, lss.MINUS_PRESS_FRAMES,
-                                              lss.MINUS_PRESS_WATCH_FRAMES, lss.MINUS_PRESS_BLANK_FRAMES))
     self.assertEqual(130, lss.DASH_MAX_MPH)  # the highest number taken for a reading of the car's dash
 
   def test_a_speed_just_below_zero_is_no_speed(self):
@@ -573,7 +569,7 @@ class TestLowSetSpeedEnter(unittest.TestCase):
     rule.feed_frames([(2, [(lss.LEVER_ADDR, lever_frame(minus=True), 0), (lss.LEVER_ADDR, lever_frame(), 0)])])
     rule.update(True, True, 8, 18, true_ms(25), False, False)
     self.assertFalse(rule.minus)  # the latest frame
-    self.assertEqual(lever_frame(), rule.frame)
+    self.assertEqual(0, rule.frame_age)
 
   def test_only_bits_4_and_5_are_the_lever(self):
     # byte0 of the car's frame with no lever: reverse (bit0), the car's cancel transition (bit3), bit6, cruise main off
@@ -583,9 +579,10 @@ class TestLowSetSpeedEnter(unittest.TestCase):
       self.assertEqual((False, False), (self.rule.minus, self.rule.plus), hex(byte0))
     self.assertEqual(0, self.rule.target)
 
-  def test_a_minus_report_running_on_after_plus_handed_back_does_not_enter_again(self):
-    # "-" at 18 holds 17. "+" inside its stretched report (the car shows both bits) takes the car to 19 and hands back.
-    # The "-" bit running on to its tenth sample is no second click: the car's number is not on 18 any more
+  def test_a_minus_report_running_on_after_plus_counts_as_a_held_minus(self):
+    # "-" at 18 holds 17. "+" inside its stretched report (the car shows both bits) takes the car to 19 and the low speed
+    # to 18: no hand-back since r93. The "-" bit running on to its tenth sample is then read as a held "-" (one more step,
+    # as for any "-" pulse of that length): one click short, under the car's number, never above it
     self.rig.minus = True
     self.rig.samples(6)
     self.assertEqual(17, self.rule.target)
@@ -593,11 +590,11 @@ class TestLowSetSpeedEnter(unittest.TestCase):
     self.rig.samples(1)
     self.rig.dash = 19
     self.rig.samples(1)
-    self.assertEqual(0, self.rule.target)
+    self.assertEqual((18, True), (self.rule.target, self.rule.active))
     self.rig.samples(4)
     self.rig.minus = self.rig.plus = False
     self.rig.samples(3)
-    self.assertEqual((0, False), (self.rule.target, self.rule.active))
+    self.assertEqual((17, True), (self.rule.target, self.rule.active))
 
   def test_a_click_at_speed_is_no_entry_whatever_stood_on_the_dash_before(self):
     # 18 stood on the dash until the brake. SET at 70 puts the car's own 73 there, and a "-" click then is the car's
@@ -619,7 +616,7 @@ class TestLowSetSpeedEnter(unittest.TestCase):
     self.assertEqual((17, True), (self.rule.target, self.rule.minus))
     self.rule.feed_frames([(0, [(lss.LEVER_ADDR, minus, lss.LEVER_BUS), (lss.LEVER_ADDR, idle, lss.LEVER_BUS)])])
     self.rule.update(True, True, 8, 18, true_ms(25), False, False)
-    self.assertEqual((17, False, idle), (self.rule.target, self.rule.minus, self.rule.frame))
+    self.assertEqual((17, False, 0), (self.rule.target, self.rule.minus, self.rule.frame_age))
 
 
 class TestLowSetSpeedSet(unittest.TestCase):
@@ -723,7 +720,8 @@ class TestLowSetSpeedSet(unittest.TestCase):
     self.assertEqual(12, self.rule.target)
     self.assertTrue(self.rule.active)
 
-  def test_the_cars_number_rising_after_set_was_let_go_hands_back(self):
+  def test_the_cars_number_rising_after_set_was_let_go_keeps_the_speed(self):
+    # since r93 a higher number of the car's with no lever only raises the hidden limit: handing back would speed up
     self.rig.v_ego = true_ms(12)
     self.rig.engage("minus", dash=19)
     self.assertEqual(12, self.rule.target)
@@ -732,7 +730,9 @@ class TestLowSetSpeedSet(unittest.TestCase):
     self.rig.step(lss.LEVER_LATE_FRAMES)
     self.assertEqual(12, self.rule.target)  # a "+" may still be on its way
     self.rig.step(1)
-    self.assertEqual(0, self.rule.target)
+    self.assertEqual((12, True), (self.rule.target, self.rule.active))
+    self.rig.samples(20)
+    self.assertEqual((12, True), (self.rule.target, self.rule.active))
 
   def test_set_seen_only_after_the_engage_still_holds_the_speed(self):
     # never so in the drive logs (SET was always seen first), but the lever's message is the slower one
@@ -833,9 +833,9 @@ class TestLowSetSpeedSet(unittest.TestCase):
     self.rig.samples(3)
     self.assertEqual((13, True), (self.rule.target, self.rule.active))
 
-  def test_the_cars_number_rising_one_clear_sample_after_set_hands_back(self):
-    # one clear sample ends the SET press: a new number of the car's after it, with no lever, is the car's own speed
-    # (the rule's own line: every logged change of the car's number came with its lever down)
+  def test_the_cars_number_rising_one_clear_sample_after_set_keeps_the_speed(self):
+    # one clear sample ends the SET press: a new number of the car's after it, with no lever, is no SET of this press and
+    # no "+": the low speed stays (until r92 it handed back to the car's number)
     self.rig.v_ego = true_ms(12)
     self.rig.minus = True
     self.rig.samples(2)
@@ -848,7 +848,7 @@ class TestLowSetSpeedSet(unittest.TestCase):
     self.rig.step(lss.LEVER_LATE_FRAMES)
     self.assertEqual(12, self.rule.target)
     self.rig.step(1)
-    self.assertEqual(0, self.rule.target)
+    self.assertEqual((12, True), (self.rule.target, self.rule.active))
 
   def test_minus_with_the_accelerator_down_at_18_under_the_cars_19_is_minus(self):
     # SET at 12 put the car's own number on 19. Sped up with the accelerator to what the dash numbers 18, the car is
@@ -1284,14 +1284,17 @@ class TestLowSetSpeedSteps(unittest.TestCase):
     self.rig.pulse("plus")
     self.assertEqual(14, self.rule.target)
 
-  def test_plus_up_to_18_hands_back_to_the_car(self):
+  def test_plus_past_18_keeps_counting_one_per_click(self):
+    # until r92 the "+" that reached 18 handed back to the car's 22: now it is 18, then 19, one per click
     for dash in (19, 20, 21):
       self.rig.pulse("plus", dash=dash)
     self.assertEqual(17, self.rule.target)
     self.rig.pulse("plus", dash=22)
-    self.assertEqual((0, 0, False, 0.), (self.rule.target, self.rule.stored, self.rule.active, self.rule.low_speed))
+    self.assertEqual((18, 0, True), (self.rule.target, self.rule.stored, self.rule.active))
+    self.assertAlmostEqual(true_ms(18), self.rule.low_speed, places=9)
+    self.assertAlmostEqual(18 * CV.MPH_TO_MS, self.rule.low_speed_cluster, places=9)
     self.rig.pulse("plus", dash=23)
-    self.assertEqual(0, self.rule.target)
+    self.assertEqual((19, True), (self.rule.target, self.rule.active))
 
   def test_a_held_plus_jumps_with_the_car(self):
     self.rig.plus = True
@@ -1302,14 +1305,17 @@ class TestLowSetSpeedSteps(unittest.TestCase):
     self.rig.samples(9)
     self.rig.dash = 25
     self.rig.samples(2)
-    self.assertEqual(0, self.rule.target)
+    self.assertEqual((21, True), (self.rule.target, self.rule.active))  # 16 + 5: no jump to the car's 25
 
-  def test_the_cars_number_rising_without_plus_hands_back(self):
+  def test_the_cars_number_rising_without_plus_keeps_the_speed(self):
+    # until r92 this handed back to the car's 31 (a speed-up); now only the hidden limit rose
     self.rig.dash = 31  # a new set speed from somewhere else, no lever
     self.rig.step(lss.LEVER_LATE_FRAMES)
     self.assertEqual(14, self.rule.target)  # a "+" may still be on its way
     self.rig.step(1)
-    self.assertEqual((0, 0, False), (self.rule.target, self.rule.stored, self.rule.active))
+    self.assertEqual((14, True), (self.rule.target, self.rule.active))
+    self.rig.pulse("plus", dash=32)  # and the next "+" counts one, from 14
+    self.assertEqual(15, self.rule.target)
 
   def test_the_cars_number_with_the_first_plus_sample_is_a_step_at_once(self):
     self.rig.plus, self.rig.dash = True, 19
@@ -1341,7 +1347,7 @@ class TestLowSetSpeedSteps(unittest.TestCase):
         rig.samples(10)
         self.assertEqual((15, True), (rig.rule.target, rig.rule.active), (samples, after))
 
-  def test_the_cars_number_later_than_that_after_plus_hands_back(self):
+  def test_the_cars_number_later_than_that_after_plus_is_not_a_step(self):
     self.rig.before_frame(0)
     self.rig.plus = True
     self.rig.step(6 * FRAME_EVERY + 1)  # seven samples
@@ -1351,15 +1357,15 @@ class TestLowSetSpeedSteps(unittest.TestCase):
     self.rig.step(lss.LEVER_LATE_FRAMES)
     self.assertEqual(14, self.rule.target)
     self.rig.step(1)
-    self.assertEqual(0, self.rule.target)
+    self.assertEqual((14, True), (self.rule.target, self.rule.active))  # kept: only the hidden limit rose
 
-  def test_the_cars_number_rising_after_plus_was_let_go_hands_back(self):
+  def test_the_cars_number_rising_after_plus_was_let_go_is_not_a_step(self):
     self.rig.pulse("plus")  # nothing moved under it, and it is over
     self.rig.dash = 19
     self.rig.step(lss.LEVER_LATE_FRAMES)
     self.assertEqual(14, self.rule.target)
     self.rig.step(1)
-    self.assertEqual(0, self.rule.target)
+    self.assertEqual((14, True), (self.rule.target, self.rule.active))
 
   def test_the_cars_number_rising_just_ahead_of_plus_is_a_step(self):
     # the car's number travels in a faster message than the lever, so it may come first
@@ -1373,7 +1379,7 @@ class TestLowSetSpeedSteps(unittest.TestCase):
       self.assertEqual((15, True), (rig.rule.target, rig.rule.active), lead)
 
   def test_a_plus_seen_later_than_the_wait_does_not_explain_the_rise(self):
-    for late, target in ((lss.LEVER_LATE_FRAMES, 15), (lss.LEVER_LATE_FRAMES + 1, 0)):
+    for late, target in ((lss.LEVER_LATE_FRAMES, 15), (lss.LEVER_LATE_FRAMES + 1, 14)):
       rig = rig_holding_14()
       rig.before_frame(late)
       rig.dash = 19
@@ -1382,13 +1388,14 @@ class TestLowSetSpeedSteps(unittest.TestCase):
       self.assertEqual(target, rig.rule.target, late)
 
   def test_the_wait_for_plus_does_not_start_over(self):
+    # a "+" first seen LEVER_LATE_FRAMES + 1 after the first rise explains neither rise, though the second came later
+    self.rig.before_frame(lss.LEVER_LATE_FRAMES + 1)
     self.rig.dash = 19
     self.rig.step(10)
     self.rig.dash = 20  # up again, still no "+"
-    self.rig.step(lss.LEVER_LATE_FRAMES - 10)
-    self.assertEqual(14, self.rule.target)
-    self.rig.step(1)
-    self.assertEqual(0, self.rule.target)
+    self.rig.step(lss.LEVER_LATE_FRAMES + 1 - 10)
+    self.rig.pulse("plus")
+    self.assertEqual((14, True), (self.rule.target, self.rule.active))
 
   def test_every_step_ahead_of_the_plus_counts(self):
     self.rig.before_frame(2)
@@ -1399,7 +1406,7 @@ class TestLowSetSpeedSteps(unittest.TestCase):
     self.rig.pulse("plus")
     self.assertEqual(16, self.rule.target)
 
-  def test_a_step_ahead_of_plus_up_to_18_hands_back_to_the_car(self):
+  def test_a_step_ahead_of_plus_past_18_keeps_counting(self):
     rig = Rig()
     rig.pulse("minus")
     self.assertEqual(17, rig.rule.target)
@@ -1407,22 +1414,18 @@ class TestLowSetSpeedSteps(unittest.TestCase):
     rig.dash = 19
     rig.step(1)
     rig.pulse("plus")
-    self.assertEqual((0, 0, False), (rig.rule.target, rig.rule.stored, rig.rule.active))
+    self.assertEqual((18, True), (rig.rule.target, rig.rule.active))
 
-  def test_a_rise_that_was_handed_back_is_forgotten(self):
-    self.rig.dash = 19  # no "+": handed back
+  def test_a_rise_no_plus_explained_is_forgotten(self):
+    self.rig.dash = 19  # no "+": only the hidden limit rose
     self.rig.step(lss.LEVER_LATE_FRAMES + 1)
-    self.assertEqual(0, self.rule.target)
+    self.assertEqual((14, True), (self.rule.target, self.rule.active))
     self.rig.samples(5)
-    self.rig.pulse("minus", dash=18)
-    for _ in range(3):
-      self.rig.pulse("minus")
-    self.assertEqual(15, self.rule.target)
     self.rig.before_frame(1)
-    self.rig.dash = 19  # and the next early number is one step, not two
+    self.rig.dash = 20  # and the next early number is one step, not two
     self.rig.step(1)
     self.rig.pulse("plus")
-    self.assertEqual(16, self.rule.target)
+    self.assertEqual(15, self.rule.target)
 
   def test_the_cruise_going_off_ends_the_wait_for_plus(self):
     self.rig.dash = 19
@@ -1826,7 +1829,7 @@ class TestLowSetSpeedSteps(unittest.TestCase):
     self.rig.step(lss.LEVER_LATE_FRAMES)
     self.assertEqual(15, self.rule.target)
     self.rig.step(1)
-    self.assertEqual(0, self.rule.target)  # a higher number with no "+": the car's own speed
+    self.assertEqual((15, True), (self.rule.target, self.rule.active))  # a higher number with no "+": kept
 
   def test_two_plus_clicks_each_with_its_number_ahead_count_one_each(self):
     for dash, target in ((19, 15), (20, 16)):
@@ -1880,11 +1883,16 @@ class TestLowSetSpeedSteps(unittest.TestCase):
     self.assertEqual(16, self.rule.target)
 
   def test_130_is_the_highest_reading(self):
-    self.rig.dash = 130  # a reading (131 is none): a higher number with no "+" is the car's own speed
-    self.rig.step(lss.LEVER_LATE_FRAMES)
-    self.assertEqual(14, self.rule.target)
+    self.rig.before_frame(1)
+    self.rig.dash = 130  # a reading (131 is none): a "+" that comes with it is a step of 112
     self.rig.step(1)
-    self.assertEqual(0, self.rule.target)
+    self.rig.pulse("plus")
+    self.assertEqual((126, True), (self.rule.target, self.rule.active))
+    self.rig.before_frame(1)
+    self.rig.dash = 131  # not a reading: the car's number stays 130 for the rule, and nothing moves
+    self.rig.step(1)
+    self.rig.pulse("plus")
+    self.assertEqual((126, True), (self.rule.target, self.rule.active))
 
   def test_plus_inside_the_report_of_a_minus_click_with_its_number_ahead_adds_one(self):
     # "-" (13), then "+" while the car still reports that "-" (both bits), the car's 18 -> 19 one update ahead of the
@@ -1905,406 +1913,599 @@ class TestLowSetSpeedSteps(unittest.TestCase):
     self.assertEqual((14, True), (self.rule.target, self.rule.active))
 
 
-class TestLowSetSpeedMinusPress(unittest.TestCase):
-  """The comma's own "-" press after a "+": 14 held under the car's 18, the experiment switched on."""
+def rig_set_at(set_at: int, dash_before: int = 30) -> Rig:
+  """SET engages the cruise at set_at (below 18): the low speed set_at under the car's own 19."""
+  rig = Rig(active=False, dash=dash_before)
+  rig.v_ego = true_ms(set_at)
+  rig.engage("minus", dash=19)
+  rig.samples(15)
+  return rig
+
+
+class TestLowSetSpeedNoJump(unittest.TestCase):
+  """Change A (r93): once the comma holds a number it keeps it above 18 too; the car's number is a hidden upper limit, and
+  a hand-back only ever goes to a car's number that is not above the comma's."""
 
   def setUp(self):
-    self.rig = Rig(minus_press=True)
+    self.rig = rig_set_at(11)  # the r92 drive: SET at 11, the car's 19: a gap of 8
+    self.rule = self.rig.rule
+    self.assertEqual((11, 19, True), (self.rule.target, self.rig.dash, self.rule.active))
+
+  def _plus(self, n=1) -> None:
+    for _ in range(n):
+      self.rig.pulse("plus", dash=self.rig.dash + 1)
+
+  def test_one_per_tap_past_18(self):
+    # the logged jumps (17 to 26, 31, 28) were this: 17 under the car's 25, then "+". Now 18, 19, 20 ... one per tap
+    seen = []
+    for _ in range(14):
+      self._plus()
+      seen.append((self.rule.target, self.rig.dash))
+    self.assertEqual([(12 + n, 20 + n) for n in range(14)], seen)
+    self.assertTrue(self.rule.active)
+    self.assertAlmostEqual(true_ms(25), self.rule.low_speed, places=9)
+    self.assertAlmostEqual(25 * CV.MPH_TO_MS, self.rule.low_speed_cluster, places=9)
+
+  def test_a_held_plus_moves_it_by_the_cars_jump(self):
+    self._plus(5)  # 16 under 24
+    self.rig.plus = True
+    self.rig.samples(2)
+    self.rig.dash = 25  # the car's hold: up to the next multiple of five, then five at a time
+    self.rig.samples(9)
+    self.assertEqual(17, self.rule.target)
+    self.rig.dash = 30
+    self.rig.samples(9)
+    self.assertEqual(22, self.rule.target)
+    self.rig.dash = 35
+    self.rig.samples(2)
+    self.rig.plus = False
+    self.rig.samples(3)
+    self.assertEqual((27, True), (self.rule.target, self.rule.active))
+
+  def test_minus_above_18_follows_the_cars_drop(self):
+    self._plus(12)  # 23 under 31
+    self.rig.pulse("minus", dash=30)
+    self.assertEqual(22, self.rule.target)
+    self.rig.pulse("minus", dash=29)
+    self.assertEqual(21, self.rule.target)
+
+  def test_a_held_minus_above_18_follows_the_cars_drops(self):
+    self._plus(12)  # 23 under 31
+    self.rig.minus = True
+    self.rig.samples(1)
+    self.rig.dash = 30
+    self.rig.samples(8)
+    self.rig.dash = 25  # the car's hold: down to the multiple of five
+    self.rig.samples(2)
+    self.rig.minus = False
+    self.rig.samples(3)
+    self.assertEqual((17, True), (self.rule.target, self.rule.active))  # 23 - 1 - 5
+
+  def test_down_through_18_and_back(self):
+    self._plus(8)  # 19 under 27
+    for car in range(26, 22, -1):
+      self.rig.pulse("minus", dash=car)
+    self.assertEqual((15, 23), (self.rule.target, self.rig.dash))
+    self._plus(4)
+    self.assertEqual((19, 27, True), (self.rule.target, self.rig.dash, self.rule.active))
+
+  def test_the_floor_still_holds(self):
+    for car in range(18, 17, -1):
+      self.rig.pulse("minus", dash=car)
+    self.rig.dash = 18
+    for _ in range(10):
+      self.rig.pulse("minus")
+    self.assertEqual((5, True), (self.rule.target, self.rule.active))
+
+  def test_dash_max_is_the_upper_bound(self):
+    self.rule.target = lss.DASH_MAX_MPH - 2
+    self.rule._step(5)
+    self.assertEqual(lss.DASH_MAX_MPH, self.rule.target)
+    self.rule._step(-200)
+    self.assertEqual(self.rule.floor, self.rule.target)
+
+  def test_brake_keeps_a_number_above_18_for_res(self):
+    self._plus(14)  # 25 under 33
+    self.rig.brake()
+    self.assertEqual((0, 25, False, 0.), (self.rule.target, self.rule.stored, self.rule.active, self.rule.low_speed))
+    self.rig.engage("plus")
+    self.assertEqual((25, 0, True), (self.rule.target, self.rule.stored, self.rule.active))
+    self.assertEqual(33, self.rig.dash)
+
+  def test_cancel_and_res_twice_above_18(self):
+    self._plus(10)  # 21 under 29
+    for _ in range(2):
+      self.rig.brake()
+      self.rig.engage("plus")
+    self.assertEqual((21, True), (self.rule.target, self.rule.active))
+
+  def test_res_to_a_car_number_not_above_the_kept_one_hands_back(self):
+    # never seen on the car (it keeps its number while armed), but if the car's number is at or below the kept one, RES
+    # is the car's own number: no faster than the kept one
+    self._plus(10)  # 21 under 29
+    self.rig.brake()
+    self.rig.dash = 21
+    self.rig.engage("plus")
+    self.assertEqual((0, 0, False), (self.rule.target, self.rule.stored, self.rule.active))
+
+  def test_main_off_forgets_a_number_above_18(self):
+    self._plus(10)
+    self.rig.brake()
+    self.rig.main = False
+    self.rig.samples(2)
+    self.rig.main = True
+    self.rig.samples(2)
+    self.rig.engage("plus")
+    self.assertEqual((0, 0, False), (self.rule.target, self.rule.stored, self.rule.active))
+
+  def test_a_metric_dash_forgets_a_number_above_18(self):
+    self._plus(10)
+    self.rig.dash = None
+    self.rig.samples(1)
+    self.assertEqual((0, 0, False), (self.rule.target, self.rule.stored, self.rule.active))
+
+  def test_set_at_speed_hands_back_to_the_speed_driven(self):
+    # SET while driving at 18 or more with the car's number not above the speed driven: both become the speed driven,
+    # and the car's own cruise is back. The way to get normal cruise back
+    self._plus(10)  # 21 under 29
+    self.rig.gas = True
+    self.rig.v_ego = true_ms(40)
+    self.rig.pulse("minus", dash=40)
+    self.assertEqual((0, 0, False), (self.rule.target, self.rule.stored, self.rule.active))
+    self.rig.gas = False
+    self._plus(1)  # the car's own cruise from now on
+    self.assertEqual((0, False), (self.rule.target, self.rule.active))
+
+  def test_set_under_a_car_number_above_the_speed_driven_is_minus(self):
+    self._plus(10)  # 21 under 29
+    self.rig.gas = True
+    self.rig.v_ego = true_ms(27)  # 6 over the 21, but under the car's 29: the car steps its number down
+    self.rig.pulse("minus", dash=28)
+    self.assertEqual((20, True), (self.rule.target, self.rule.active))
+
+  def test_set_near_the_low_speed_is_minus(self):
+    self._plus(10)  # 21 under 29
+    self.rig.gas = True
+    self.rig.v_ego = true_ms(24)  # 3 over: "-" with the accelerator down, as the car takes it
+    self.rig.pulse("minus", dash=28)
+    self.assertEqual((20, True), (self.rule.target, self.rule.active))
+
+  def test_minus_from_18_one_under_the_cars_number(self):
+    # entered at 17 under the car's 18, "+" to 18 under 19: one apart. "-" takes the car to 18 and the low speed to 17,
+    # in the same update when the car's drop comes with the lever's first sample or after it: no hand-back between
+    rig = Rig()
+    rig.pulse("minus")
+    rig.pulse("plus", dash=19)
+    self.assertEqual((18, 19), (rig.rule.target, rig.dash))
+    for drop_at in (0, 1, 3):
+      rig.pulse("minus", dash=18, dash_at=drop_at)
+      self.assertEqual((17, True), (rig.rule.target, rig.rule.active), drop_at)
+      rig.pulse("plus", dash=19)
+      self.assertEqual((18, True), (rig.rule.target, rig.rule.active), drop_at)
+
+  def test_a_drop_ahead_of_its_lever_one_apart_hands_back_there(self):
+    # the 1 in 540 "-" clicks whose number came an update before the lever's first sample: one apart, the car's number
+    # is then the low speed, and it hands back there: one click short, never faster
+    rig = Rig()
+    rig.pulse("minus")
+    rig.pulse("plus", dash=19)
+    rig.samples(5)
+    rig.before_frame(1)
+    rig.dash = 18
+    rig.step(1)
+    self.assertEqual((0, 0, False), (rig.rule.target, rig.rule.stored, rig.rule.active))
+    rig.pulse("minus")
+    self.assertEqual((0, False), (rig.rule.target, rig.rule.active))  # the car's 18 only just came: no entry from it
+
+  def test_a_drop_with_no_lever_to_the_low_speed_hands_back(self):
+    self._plus(10)  # 21 under 29
+    self.rig.dash = 22  # the car's number down some other way, still above: nothing
+    self.rig.samples(5)
+    self.assertEqual((21, True), (self.rule.target, self.rule.active))
+    self.rig.dash = 21  # at the low speed: the car's own number again, the same speed
+    self.rig.step(1)
+    self.assertEqual((0, 0, False), (self.rule.target, self.rule.stored, self.rule.active))
+
+  def test_a_drop_with_no_lever_below_the_low_speed_hands_back(self):
+    self._plus(10)  # 21 under 29
+    self.rig.dash = 20
+    self.rig.step(1)
+    self.assertEqual((0, 0, False), (self.rule.target, self.rule.stored, self.rule.active))
+
+  def test_a_rise_with_no_lever_above_18_keeps_it(self):
+    self._plus(10)  # 21 under 29
+    self.rig.dash = 40
+    self.rig.samples(10)
+    self.assertEqual((21, True), (self.rule.target, self.rule.active))
+
+  def test_the_standstill_hold_keeps_a_number_above_18(self):
+    self._plus(10)
+    self.rig.state, self.rig.standstill, self.rig.v_ego = 7, True, 0.
+    self.rig.samples(20)
+    self.assertEqual((21, True), (self.rule.target, self.rule.active))
+
+
+class NeverFasterRig(Rig):
+  """A Rig that checks, after every update, the property behind Change A: a low speed in force is below the car's own
+  number, and with the cruise staying on the rule lets go of a low speed only to a car's number not above it, or by a SET
+  (the accelerator and the lever down) at a speed driven of 18 or more that the car's number is not above."""
+
+  def __init__(self, test: unittest.TestCase, seed: int):
+    self.test, self.seed = test, seed
+    self.hand_backs = self.in_force = self.above_18 = 0
+    self._prev = (0, False)
+    super().__init__()
+
+  def after_update(self) -> None:
+    rule, (prev_target, prev_active) = self.rule, self._prev
+    if rule.active:
+      self.test.assertTrue(self.dash is not None and 0 < rule.target < self.dash, (self.seed, self.t, rule.target, self.dash))
+      self.test.assertLess(rule.low_speed, true_ms(self.dash))
+      self.in_force += 1
+      self.above_18 += rule.target >= 18
+    if prev_active and not rule.target and self.main and self.active and self.dash is not None:
+      number = lss.dash_number(self.v_ego)
+      by_set = self.gas and self.minus and number >= 18 and self.dash <= number
+      self.test.assertTrue(self.dash <= prev_target or by_set, (self.seed, self.t, prev_target, self.dash, number))
+      self.hand_backs += 1
+    self._prev = (rule.target, rule.active)
+
+
+class TestLowSetSpeedNeverFaster(unittest.TestCase):
+  def _drive(self, seed: int) -> NeverFasterRig:
+    """A random drive: clicks and held levers the car answers, SET with the accelerator, brake and RES or SET, the car's
+    number moving with no lever, speed changes, cruise main off, stops in the hold."""
+    rng = random.Random(seed)
+    rig = NeverFasterRig(self, seed)
+    rig.dash = rng.choice((18, 19, 25, 33))
+    for _ in range(140):
+      action = rng.choice(("plus", "plus", "plus", "minus", "minus", "held_plus", "held_minus", "set_gas", "set_low",
+                           "brake_res", "rise", "drop", "speed", "wait", "main", "stand"))
+      car = rig.dash
+      if action in ("plus", "minus"):
+        moved = min(car + 1, 130) if action == "plus" else max(car - 1, 18)
+        rig.pulse(action, dash=moved if rig.active else None, dash_at=rng.randrange(0, 4))
+      elif action == "held_plus":
+        rig.pulse("plus", samples=rng.randrange(10, 20), dash=min((car // 5 + 1) * 5, 130) if rig.active else None)
+      elif action == "held_minus":
+        rig.pulse("minus", samples=rng.randrange(10, 20), dash=max(((car - 1) // 5) * 5, 18) if rig.active else None)
+      elif action == "set_gas":
+        rig.gas = True
+        rig.v_ego = true_ms(rng.randrange(8, 60))
+        number = lss.dash_number(rig.v_ego)
+        took = number >= 18 and car <= number  # the car's own SET with the accelerator down; else it steps down
+        rig.pulse("minus", dash=(number if took else max(car - 1, 18)) if rig.active else None, dash_at=3)
+        rig.gas = False
+      elif action == "set_low":
+        rig.brake()
+        rig.v_ego = true_ms(rng.randrange(5, 18))
+        rig.engage("minus", dash=19)
+      elif action == "brake_res":
+        rig.brake()
+        rig.samples(rng.randrange(1, 20))
+        rig.engage(rng.choice(("plus", "plus", "minus")))
+      elif action in ("rise", "drop"):
+        rig.dash = min(car + rng.randrange(1, 8), 130) if action == "rise" else max(car - rng.randrange(1, 4), 18)
+        rig.samples(rng.randrange(1, 8))
+      elif action == "speed":
+        rig.v_ego = true_ms(rng.randrange(5, 60))
+        rig.samples(3)
+      elif action == "wait":
+        rig.samples(rng.randrange(1, 30))
+      elif action == "main":
+        rig.main = rig.active = False
+        rig.samples(3)
+        rig.main = True
+        rig.samples(3)
+      else:
+        rig.standstill, rig.v_ego, rig.state = True, 0., 7
+        rig.samples(10)
+        rig.standstill, rig.v_ego, rig.state = False, true_ms(12), 8
+        rig.samples(5)
+    return rig
+
+  def test_never_above_the_cars_number_and_no_hand_back_speeds_up(self):
+    in_force = above_18 = hand_backs = 0
+    for seed in range(60):
+      rig = self._drive(seed)
+      in_force, above_18, hand_backs = in_force + rig.in_force, above_18 + rig.above_18, hand_backs + rig.hand_backs
+    # the drives did hold low speeds, above 18 as well, and did let go of them
+    self.assertGreater(in_force, 100000)
+    self.assertGreater(above_18, 10000)
+    self.assertGreater(hand_backs, 30)
+
+
+class TestLowSetSpeedDashNumber(unittest.TestCase):
+  """Change B (r93, its own switch): the number the car controller shows on the dash in the car's own 0x399 frame."""
+
+  def setUp(self):
+    self.rig = Rig(dash_shown=True)
     self.rule = self.rig.rule
     for _ in range(4):
       self.rig.pulse("minus")
     self.assertEqual(14, self.rule.target)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
 
-  def _plus(self, dash=19) -> None:
-    """One "+" click the car took, up to the lever's release."""
-    self.rig.plus = True
-    self.rig.samples(1)
-    self.rig.dash = dash
-    self.rig.samples(6)
-    self.rig.plus = False
-
-  def _until(self, state, limit=400) -> int:
-    for n in range(limit):
-      if self.rule.minus_state == state:
-        return n
-      self.rig.step(1)
-    self.fail(f"never reached state {state}, at {self.rule.minus_state}")
-
-  def test_states(self):
-    self.assertEqual((0, 1, 2, 3, 4, 5), (MinusPress.IDLE, MinusPress.WAITING, MinusPress.PRESSING, MinusPress.WATCHING,
-                                          MinusPress.WORKED, MinusPress.NO_EFFECT))
-
-  def test_off_without_the_switch(self):
-    rig = Rig()
-    for _ in range(4):
-      rig.pulse("minus")
-    rig.pulse("plus", dash=19)
-    rig.step(400)
-    self.assertEqual((15, MinusPress.IDLE, 0), (rig.rule.target, rig.rule.minus_state, rig.sends))
-
-  def test_a_plus_starts_a_try(self):
-    self._plus()
-    self.assertEqual((15, MinusPress.WAITING, 0), (self.rule.target, self.rule.minus_state, self.rig.sends))
-
-  def test_a_plus_seen_after_the_cars_number_still_starts_a_try(self):
-    self.rig.before_frame(1)
-    self.rig.dash = 19
+  def _feed(self, *frames, src=0) -> None:
+    """These frames of the car's in the next update, and from then on no frames of the Rig's own."""
+    self.rig.sm = False
+    self.rule.feed_frames([(0, [(lss.SM_ADDR, f, src) for f in frames])])
     self.rig.step(1)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.rig.plus = True
-    self.rig.samples(7)
-    self.rig.plus = False
-    self.assertEqual((15, MinusPress.WAITING, 0), (self.rule.target, self.rule.minus_state, self.rig.sends))
-    self._until(MinusPress.PRESSING)
-    self.rig.step(FRAME_EVERY)
-    self.assertGreater(self.rig.sends, 0)
 
-  def test_a_plus_let_go_just_before_the_cars_number_still_starts_a_try(self):
-    self.rig.before_frame(0)
-    self.rig.plus = True
-    self.rig.step(6 * FRAME_EVERY + 1)  # seven samples
-    self.rig.plus = False
-    self.rig.step(FRAME_EVERY)  # the clear sample is in
-    self.assertEqual((14, MinusPress.IDLE), (self.rule.target, self.rule.minus_state))
-    self.rig.dash = 19
-    self.rig.step(1)
-    self.assertEqual((15, MinusPress.WAITING, 0), (self.rule.target, self.rule.minus_state, self.rig.sends))
-    self._until(MinusPress.PRESSING)
-    self.rig.step(FRAME_EVERY)
-    self.assertGreater(self.rig.sends, 0)
+  def test_shows_the_low_speed_in_the_cars_frame(self):
+    self.assertEqual(14, self.rule.dash_show)
+    self.assertEqual(sm_frame(18), self.rule.sm_frame)
+    self.assertEqual(bytes((0x10, 0x66, 0x00, 14, 0, 0, 0, 0)), self.rule.dash_frame)
 
-  def test_it_waits_for_the_plus_to_end(self):
-    self.rig.plus = True
-    self.rig.samples(1)
-    self.rig.dash = 19
-    self.rig.samples(20)  # "+" held on, the number does not move again
-    self.assertEqual(MinusPress.WAITING, self.rule.minus_state)
-    self.assertEqual(0, self.rig.sends)
+  def test_only_byte3_is_changed(self):
+    car = bytes((0x1F, 0x46, 0x02, 33, 0xAA, 0x00, 0x20, 0xFF))
+    self._feed(car)
+    self.assertEqual(car[:3] + bytes((14,)) + car[4:], self.rule.dash_frame)
 
-  def test_it_gives_up_waiting(self):
-    self.rig.plus = True
-    self.rig.samples(1)
-    self.rig.dash = 19
-    self.rig.step(lss.MINUS_PRESS_WAIT_FRAMES + 10)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.assertEqual(0, self.rig.sends)
+  def test_it_follows_the_low_speed_past_18(self):
+    shown = []
+    for n in range(8):
+      self.rig.pulse("plus", dash=19 + n)
+      shown.append(self.rule.dash_show)
+    self.assertEqual(list(range(15, 23)), shown)
+    self.assertEqual(sm_frame(26)[:3] + bytes((22,)) + sm_frame(26)[4:], self.rule.dash_frame)
 
-  def test_the_press_starts_after_the_settle_time(self):
-    self._plus()
-    waited = self._until(MinusPress.PRESSING)
-    self.assertTrue(lss.MINUS_PRESS_SETTLE_FRAMES - FRAME_EVERY <= waited <= lss.MINUS_PRESS_SETTLE_FRAMES + FRAME_EVERY, waited)
-    self.assertEqual(0, self.rig.sends)
+  def test_in_the_active_and_standstill_hold_states_only(self):
+    for state in range(16):
+      self._feed(sm_frame(18, state=state))
+      self.assertEqual(14 if state in (5, 6, 10, 11) else 0, self.rule.dash_show, state)
+      self.assertEqual(state in (5, 6, 10, 11), self.rule.dash_frame is not None, state)
 
-  def test_three_sends_for_each_frame_of_the_car(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    asked = []
-    for _ in range(lss.MINUS_PRESS_FRAMES):
-      self.rig.step(1)
-      asked.append((self.rule.frame_age, self.rule.send_minus))
-    self.assertTrue(all(send == (age <= 2) for age, send in asked), asked)
-    self.assertEqual(lss.MINUS_PRESS_FRAMES // FRAME_EVERY * 3, self.rig.sends)
+  def test_not_with_main_off_in_the_cars_frame(self):
+    self._feed(sm_frame(18, main=False))
+    self.assertEqual((0, None), (self.rule.dash_show, self.rule.dash_frame))
 
-  def test_the_frame_to_send_is_the_cars_latest_with_minus(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.step(FRAME_EVERY)
-    self.assertEqual(lever_frame(), self.rule.frame)
-    self.assertEqual(lever_frame(minus=True), self.rule.minus_frame)
+  def test_the_other_bits_of_the_frame_do_not_matter(self):
+    for car in (sm_frame(18, lines=0), sm_frame(18, fault=True), sm_frame(18, b0_rest=0xEF), sm_frame(18, tail=b"\xff" * 4)):
+      self._feed(car)
+      self.assertEqual(14, self.rule.dash_show, car.hex())
 
-  def test_no_effect_ends_it_for_the_drive(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.step(lss.MINUS_PRESS_FRAMES + 1)
-    self.assertEqual(MinusPress.WATCHING, self.rule.minus_state)
-    sends = self.rig.sends
-    self.rig.step(lss.MINUS_PRESS_WATCH_FRAMES)
-    self.assertEqual(MinusPress.NO_EFFECT, self.rule.minus_state)
-    self.assertEqual(sends, self.rig.sends)  # nothing sent while watching
-    self.assertEqual(15, self.rule.target)
-    self.rig.pulse("plus", dash=20)
-    self.rig.step(400)
-    self.assertEqual((16, MinusPress.NO_EFFECT, sends), (self.rule.target, self.rule.minus_state, self.rig.sends))
+  def test_stops_in_the_update_the_cars_frame_says_armed(self):
+    self._feed(sm_frame(18, state=2))
+    self.assertEqual(0, self.rule.dash_show)
+    self.assertTrue(self.rule.active)  # the low speed itself is not the frame's business
+    self._feed(sm_frame(18))
+    self.assertEqual(14, self.rule.dash_show)
 
-  def test_no_effect_survives_the_cruise_going_off(self):
-    self._plus()
-    self._until(MinusPress.NO_EFFECT)
-    self.rig.brake()
-    self.rig.engage("plus")
-    self.assertEqual(15, self.rule.target)
-    self.rig.pulse("plus", dash=20)
-    self.rig.step(300)
-    self.assertEqual(MinusPress.NO_EFFECT, self.rule.minus_state)
-
-  def test_it_worked_when_the_number_comes_back(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.step(12)
-    self.rig.dash = 18  # the car took the comma's "-"
-    self.rig.step(2)
-    self.assertEqual(MinusPress.WORKED, self.rule.minus_state)
-    self.assertFalse(self.rule.send_minus)
-    self.rig.step(200)
-    self.assertEqual((15, MinusPress.WORKED), (self.rule.target, self.rule.minus_state))  # the low speed did not step down
-
-  def test_it_worked_while_watching(self):
-    self._plus()
-    self._until(MinusPress.WATCHING)
-    self.rig.step(40)
-    self.rig.dash = 18
-    self.rig.step(2)
-    self.assertEqual((15, MinusPress.WORKED), (self.rule.target, self.rule.minus_state))
-
-  def test_after_it_worked_the_next_plus_tries_again(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.dash = 18
-    self._until(MinusPress.WORKED)
-    self.rig.samples(10)
-    sends = self.rig.sends
-    self._plus()
-    self.assertEqual((16, MinusPress.WAITING), (self.rule.target, self.rule.minus_state))
-    self._until(MinusPress.PRESSING)
-    self.rig.step(FRAME_EVERY)
-    self.assertGreater(self.rig.sends, sends)
-
-  def test_the_accelerator_drops_the_try_without_a_verdict(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.gas = True
-    self.rig.step(2)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.assertFalse(self.rule.send_minus)
-    self.rig.gas = False
-    self.rig.samples(10)
-    self._plus(dash=20)
-    self.assertEqual(MinusPress.WAITING, self.rule.minus_state)
-
-  def test_the_cruise_going_off_drops_the_try(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
+  def test_stops_with_the_cruise_off_before_the_cars_frame_says_so(self):
+    self.rig.sm = False  # the car's last frame still says active
     self.rig.active = False
-    self.rig.step(2)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.assertFalse(self.rule.send_minus)
+    self.rig.step(1)
+    self.assertEqual((0, None, 14), (self.rule.dash_show, self.rule.dash_frame, self.rule.stored))
 
-  def test_standing_drops_the_try(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.standstill = True
-    self.rig.step(2)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
+  def test_brake_and_res(self):
+    self.rig.brake()
+    self.assertEqual(0, self.rule.dash_show)
+    self.assertEqual([0] * 5 * FRAME_EVERY, self.rig.shown[-5 * FRAME_EVERY:])
+    self.rig.engage("plus")
+    self.assertEqual(14, self.rule.dash_show)
 
-  def test_the_standstill_hold_drops_the_try(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.state = 7
-    self.rig.step(2)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
+  def test_not_from_a_frame_older_than_1_2_s(self):
+    self._feed(sm_frame(18))
+    self.rig.sm = False
+    self.rig.step(lss.DASH_FRAME_MAX_AGE)
+    self.assertEqual(14, self.rule.dash_show)  # 120 updates after it
+    self.rig.step(1)
+    self.assertEqual((0, None), (self.rule.dash_show, self.rule.dash_frame))
+    self._feed(sm_frame(18))
+    self.assertEqual(14, self.rule.dash_show)
 
-  def test_the_way_out_drops_the_try(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.state = 0  # a cancel under way, CRUISE_ACTIVE still set
-    self.rig.step(2)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.assertFalse(self.rule.send_minus)
+  def test_the_cars_rate_keeps_it_going(self):
+    # one frame every 1.02 s (102 updates), and nothing else: shown in every update
+    self.rig.sm = False
+    shown = []
+    for _ in range(5):
+      self._feed(sm_frame(18))
+      shown.append(self.rule.dash_show)
+      for _ in range(101):
+        self.rig.step(1)
+        shown.append(self.rule.dash_show)
+    self.assertEqual([14] * len(shown), shown)
 
-  def test_a_second_plus_while_waiting_drops_the_try(self):
-    self._plus()
-    self.rig.samples(2)
-    self.assertEqual(MinusPress.WAITING, self.rule.minus_state)
-    self._plus(dash=20)
-    self.assertEqual((16, MinusPress.IDLE), (self.rule.target, self.rule.minus_state))
-    self.rig.step(300)
-    self.assertEqual(0, self.rig.sends)
+  def test_never_above_the_cars_own_number(self):
+    self.assertEqual(14, lss.dash_number_shown(sm_frame(14), 14))
+    self.assertEqual(0, lss.dash_number_shown(sm_frame(14), 15))
+    self.assertEqual(0, lss.dash_number_shown(sm_frame(0), 5))
+    self.assertEqual(0, lss.dash_number_shown(sm_frame(18), 0))
+    self.assertEqual(1, lss.dash_number_shown(sm_frame(18), 1))
+    self.assertEqual(0, lss.dash_number_shown(sm_frame(18)[:7], 5))
+    self.assertEqual(0, lss.dash_number_shown(b"", 5))
+    for car in range(256):
+      for low in range(0, 140, 7):
+        shown = lss.dash_number_shown(sm_frame(car), low)
+        self.assertTrue(shown == 0 or 1 <= shown <= car, (car, low))
 
-  def test_the_drivers_plus_during_the_press_drops_the_try(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.step(5)
-    self.rig.plus = True
-    self.rig.samples(2)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.assertFalse(self.rule.send_minus)
+  def test_dash_frame(self):
+    self.assertIsNone(lss.dash_frame(sm_frame(18), 0))
+    self.assertIsNone(lss.dash_frame(b"", 14))
+    self.assertIsNone(lss.dash_frame(sm_frame(18)[:7], 14))
+    car = bytes(range(10, 18))
+    self.assertEqual(bytes((10, 11, 12, 9, 14, 15, 16, 17)), lss.dash_frame(car, 9))
 
-  def test_the_drivers_minus_while_waiting_drops_the_try(self):
-    self._plus()
-    self.rig.samples(1)
-    self.rig.pulse("minus", dash=18)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.assertEqual(14, self.rule.target)  # their own click counted, once
-    self.rig.step(300)
-    self.assertEqual(0, self.rig.sends)
-
-  def test_the_drivers_minus_during_the_press_is_no_verdict_and_no_step(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.step(FRAME_EVERY)
-    self.rig.minus = True
-    self.rig.samples(1)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.rig.dash = 18  # the car took their click: not the comma's doing, so no "it worked"
-    self.rig.samples(6)
-    self.rig.minus = False
-    self.rig.samples(10)
-    self.assertEqual((15, MinusPress.IDLE), (self.rule.target, self.rule.minus_state))
-
-  def test_a_minus_right_after_the_press_never_steps(self):
-    self._plus()
-    self._until(MinusPress.WATCHING)
-    self.rig.dash = 18
-    self._until(MinusPress.WORKED)
-    self.rig.minus = True  # within the blank time after the try
-    self.rig.samples(7)
-    self.rig.minus = False
-    self.rig.samples(3)
-    self.assertEqual(15, self.rule.target)
-    self.rig.samples(10)
-    self.rig.pulse("minus")  # later clicks count again
-    self.assertEqual(14, self.rule.target)
-
-  def test_a_set_right_after_the_press_is_ignored(self):
-    self._plus()
-    self._until(MinusPress.WATCHING)
-    self.rig.dash = 18
-    self._until(MinusPress.WORKED)
-    self.rig.gas = True
-    self.rig.v_ego = true_ms(19.4)
-    self.rig.minus = True  # within the blank time after the try
-    self.rig.samples(4)
-    self.rig.minus = False
-    self.rig.samples(3)
-    self.assertEqual(15, self.rule.target)
-
-  def test_the_drivers_minus_while_watching_is_no_verdict_and_no_step(self):
-    self._plus()
-    self._until(MinusPress.WATCHING)
-    self.rig.step(40)
-    self.rig.minus = True
-    self.rig.samples(1)
-    self.assertEqual(MinusPress.IDLE, self.rule.minus_state)
-    self.rig.dash = 18  # the car took their click: the comma cannot tell it from its own press, so it steps nothing
-    self.rig.samples(6)
-    self.rig.minus = False
-    self.rig.samples(10)
-    self.assertEqual((15, MinusPress.IDLE), (self.rule.target, self.rule.minus_state))
-    self.rig.pulse("minus")  # later clicks count again
-    self.assertEqual(14, self.rule.target)
-
-  def test_the_low_speed_handed_back_during_the_press_drops_the_try(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.step(FRAME_EVERY)
-    self.assertGreater(self.rig.sends, 0)
-    self.rig.dash = 25  # the car took a new set speed some other way
-    self.rig.step(lss.LEVER_LATE_FRAMES + 1)
-    self.assertEqual((0, False, MinusPress.IDLE), (self.rule.target, self.rule.active, self.rule.minus_state))
-    sends = self.rig.sends
-    self.rig.step(300)
-    self.assertEqual((sends, MinusPress.IDLE), (self.rig.sends, self.rule.minus_state))
-
-  def test_a_jump_of_the_cars_number_does_not_start_a_try(self):
-    self.rig.plus = True
-    self.rig.samples(9)
-    self.rig.dash = 20  # a held "+": 18 -> 20
-    self.rig.samples(2)
-    self.rig.plus = False
-    self.rig.step(300)
-    self.assertEqual((16, MinusPress.IDLE, 0), (self.rule.target, self.rule.minus_state, self.rig.sends))
-
-  def test_plus_reaching_18_does_not_start_a_try(self):
-    rig = Rig(minus_press=True)
-    rig.pulse("minus")
-    self.assertEqual(17, rig.rule.target)
-    rig.pulse("plus", dash=19)
-    self.assertEqual((0, MinusPress.IDLE), (rig.rule.target, rig.rule.minus_state))
-    rig.step(300)
-    self.assertEqual(0, rig.sends)
-
-  def test_no_send_unless_the_cars_frame_is_the_plain_active_one(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rule.feed_frames([(0, [(lss.LEVER_ADDR, bytes((0x8E,)) + lever_frame()[1:], 0)])])
-    self.rule.update(True, True, 8, 19, true_ms(25), False, False)
-    self.assertEqual(MinusPress.PRESSING, self.rule.minus_state)
-    self.assertIsNone(self.rule.minus_frame)
-    self.assertFalse(self.rule.send_minus)
-
-  def test_no_send_once_the_cars_frames_stop(self):
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.rig.frames = False
-    self.rig.step(FRAME_EVERY)
-    sends = self.rig.sends
-    self.rig.step(20)
-    self.assertEqual(sends, self.rig.sends)
-
-  def test_never_a_send_outside_the_press(self):
-    self._plus()
-    self._until(MinusPress.NO_EFFECT)
-    self.assertEqual(lss.MINUS_PRESS_FRAMES // FRAME_EVERY * 3, self.rig.sends)
-
-  def test_each_try_has_its_own_clock(self):
-    # the first try worked late (the number back 1.3 s into it). The next "+", held for 0.8 s, is waited out and pressed
-    # for like the first: the time of the try before does not count against it
-    self._plus()
-    self._until(MinusPress.WATCHING)
-    self.rig.step(100)
-    self.rig.dash = 18
-    self._until(MinusPress.WORKED)
-    self.rig.samples(10)
-    sends = self.rig.sends
-    self.rig.plus = True
-    self.rig.samples(1)
-    self.rig.dash = 19
-    self.rig.samples(12)
-    self.rig.plus = False
-    self._until(MinusPress.PRESSING)
-    self.rig.step(FRAME_EVERY)
-    self.assertGreater(self.rig.sends, sends)
-
-  def test_a_drivers_minus_as_the_commas_press_begins_does_not_step_inside_the_blank(self):
-    # the car's frames come every 6 or 7 updates, so the driver's own "-" can show first in the very update after the
-    # comma's press began. The try is dropped, and for the 0.3 s after it the low speed does not move
-    self._plus()
-    self._until(MinusPress.PRESSING)
-    self.assertEqual(15, self.rule.target)
-    self.rig.frames = False  # the car's frames by hand from here, off the Rig's own beat
-    for n in range(lss.MINUS_PRESS_BLANK_FRAMES):
-      if n % FRAME_EVERY == 0:
-        if n:
-          self.rig.dash = 18  # the car takes the driver's "-"
-        self.rule.feed_frames([(0, [(lss.LEVER_ADDR, lever_frame(minus=True), lss.LEVER_BUS)])])
+  def test_only_the_cars_frames_from_bus_0_with_8_bytes(self):
+    self.rig.sm = False
+    for src, frame in ((2, sm_frame(18, state=2)), (128, sm_frame(18, state=2)), (130, sm_frame(18, state=2)), (0, sm_frame(18, state=2)[:7])):
+      self.rule.feed_frames([(0, [(lss.SM_ADDR, frame, src)])])
       self.rig.step(1)
-      self.assertEqual((15, MinusPress.IDLE), (self.rule.target, self.rule.minus_state), n)
-    self.assertEqual(0, self.rig.sends)
+      self.assertEqual((sm_frame(18), 14), (self.rule.sm_frame, self.rule.dash_show), src)
+
+  def test_the_latest_frame_of_an_update(self):
+    self._feed(sm_frame(18), sm_frame(18, state=2))
+    self.assertEqual(0, self.rule.dash_show)
+    self._feed(sm_frame(18, state=2), sm_frame(18))
+    self.assertEqual(14, self.rule.dash_show)
+
+  def test_nothing_while_no_low_speed_is_held(self):
+    rig = Rig(dash_shown=True)
+    rig.samples(30)
+    self.assertEqual({0}, set(rig.shown))
+    rig.pulse("minus")
+    rig.pulse("plus", dash=19)
+    rig.gas, rig.v_ego = True, true_ms(30)
+    rig.pulse("minus", dash=30)  # SET at speed: the car's own cruise again
+    rig.samples(30)
+    self.assertEqual(([0] * 30 * FRAME_EVERY, 0), (rig.shown[-30 * FRAME_EVERY:], rig.rule.target))
+
+  def test_also_in_the_standstill_hold_states(self):
+    # stopped in traffic the dash keeps the comma's number instead of flipping to the car's at every stop
+    self.rig.state, self.rig.standstill, self.rig.v_ego = 7, True, 0.
+    for state in (10, 11):
+      self.rig.sm_state = state
+      self.rig.samples(2)
+      self.assertEqual((14, True), (self.rule.dash_show, self.rule.active), state)
+    self.rig.sm_state = None
+    self.rig.samples(2)
+    self.assertEqual(14, self.rule.dash_show)
+
+
+class TraceRig(Rig):
+  """A Rig that keeps what the rule held in every update (all but the dash number)."""
+
+  def __init__(self, **kwargs):
+    self.trace: list[tuple] = []
+    super().__init__(**kwargs)
+
+  def after_update(self) -> None:
+    r = self.rule
+    self.trace.append((r.target, r.stored, r.active, r.low_speed, r.low_speed_cluster, r.minus, r.plus))
+
+
+class TestLowSetSpeedSwitchOff(unittest.TestCase):
+  """With a switch off nothing it would add may happen: the dash switch only adds the number, and Cruise Below 18 off is
+  the car as without the feature, with the dash switch on or off."""
+
+  def _drive(self, rig: Rig) -> None:
+    for _ in range(3):
+      rig.pulse("minus")
+    for n in range(10):
+      rig.pulse("plus", dash=19 + n)
+    rig.brake()
+    rig.engage("plus")
+    rig.pulse("minus", dash=27)
+    rig.gas, rig.v_ego = True, true_ms(40)
+    rig.pulse("minus", dash=40)
+
+  def test_the_dash_switch_changes_nothing_but_the_number(self):
+    rigs = [TraceRig(dash_shown=False), TraceRig(dash_shown=True)]
+    for rig in rigs:
+      self._drive(rig)
+    self.assertEqual(rigs[0].trace, rigs[1].trace)
+    self.assertGreater(sum(1 for t in rigs[0].trace if t[2]), 500)  # a low speed in force for most of it
+    self.assertEqual({0}, set(rigs[0].shown))
+    self.assertGreater(sum(1 for x in rigs[1].shown if x), 500)
+
+  def _car(self, params) -> list:
+    """The real car interface over the same frames: "-" clicks on the car's 18, "+" clicks it takes, the car's 0x399 on
+    every change and every second. What it publishes and sends, in every update."""
+    CI = build_interface(params)
+    CI.update([])
+    pack = CANPacker(DBC[CAR][Bus.pt]).make_can_msg
+    CC_SP = structs.CarControlSP()
+    out, dash, sm_last = [], 18, b""
+    for n in range(2400):
+      phase = n % 300
+      minus = n < 600 and 100 <= phase < 145
+      plus = n >= 600 and 100 <= phase < 145
+      if plus and phase == 110:
+        dash += 1
+      frames = [pack("PCM_CRUISE", 0, {"CRUISE_ACTIVE": 1, "CRUISE_STATE": 8, "GAS_RELEASED": 1}),
+                pack("PCM_CRUISE_2", 0, {"MAIN_ON": 1, "SET_SPEED": 28}),
+                pack("BODY_CONTROL_STATE_2", 0, {"UNITS": 3}),
+                pack("WHEEL_SPEEDS", 0, {f"WHEEL_SPEED_{w}": 20. for w in ("FL", "FR", "RL", "RR")})]
+      if n % FRAME_EVERY == 0:
+        frames.append(CanData(lss.LEVER_ADDR, lever_frame(minus=minus, plus=plus), 0))
+      if n % 100 == 0 or sm_frame(dash) != sm_last:
+        sm_last = sm_frame(dash)
+        frames.append(CanData(lss.SM_ADDR, sm_last, 0))
+      cs, cs_sp = CI.update([(n * 10_000_000, frames)])
+      CC = structs.CarControl()
+      CC.enabled, CC.longActive = True, True
+      _, msgs = CI.apply(CC.as_reader(), CC_SP, n * 10_000_000)
+      out.append((repr(cs), cs_sp, [(a, bytes(d), b) for a, d, b in msgs]))
+    return out
+
+  def test_cruise_below_18_off_is_the_car_without_it(self):
+    plain = self._car({})
+    for params in ({"ToyotaLowSetSpeed": False, "ToyotaLowSetSpeedFloor": 9, "ToyotaLowSetSpeedDash": True},
+                   {"ToyotaLowSetSpeed": 0, "ToyotaLowSetSpeedDash": 1}, {"ToyotaLowSetSpeedDash": True}):
+      self.assertEqual(plain, self._car(params), params)
+    self.assertEqual({(0., 0., 0)}, {(sp.cruiseLowSpeed, sp.cruiseLowSpeedCluster, sp.cruiseLowDash) for _, sp, _ in plain})
+
+  def test_the_dash_switch_off_sends_and_publishes_no_number(self):
+    off, on = self._car(ON), self._car(ON_DASH)
+    self.assertEqual([cs for cs, _, _ in off], [cs for cs, _, _ in on])
+    for (_, sp_off, msgs_off), (_, sp_on, msgs_on) in zip(off, on, strict=True):
+      self.assertEqual(0, sp_off.cruiseLowDash)
+      self.assertEqual(sp_off, structs.CarStateSP(**{**sp_on.__dict__, "cruiseLowDash": 0}))
+      self.assertEqual(msgs_off, [m for m in msgs_on if m[0] != lss.SM_ADDR])
+      self.assertEqual([], [m for m in msgs_off if m[0] in (lss.SM_ADDR, lss.LEVER_ADDR)])
+    held = [sp.cruiseLowSpeedCluster for _, sp, _ in on]
+    shown = [sp.cruiseLowDash for _, sp, _ in on]
+    self.assertEqual(sorted({round(v / CV.MPH_TO_MS) for v in held if v}), list(range(16, 23)))  # 17, 16, then up past 18
+    self.assertEqual({round(v / CV.MPH_TO_MS) for v in held if v}, {s for s in shown if s})
+    sends = [m for _, _, msgs in on for m in msgs if m[0] == lss.SM_ADDR]
+    self.assertGreater(len(sends), 150)
+    self.assertTrue(all(m[2] == 0 and len(m[1]) == 8 and 16 <= m[1][3] <= 22 for m in sends))
+
+
+class TestLowSetSpeedMinusPressRemoved(unittest.TestCase):
+  """r93: the comma's own "-" press (r90, proven inert on the car) is gone, with its switch, its flags and its field."""
+
+  def test_no_rule_part_left(self):
+    for name in ("MinusPress", "minus_frame", "LEVER_IDLE", "LEVER_IDLE_MINUS", "MINUS_PRESS_FRAMES", "MINUS_PRESS_SEND_AGE",
+                 "MINUS_PRESS_SETTLE_FRAMES", "MINUS_PRESS_WAIT_FRAMES", "MINUS_PRESS_WATCH_FRAMES", "MINUS_PRESS_BLANK_FRAMES"):
+      self.assertFalse(hasattr(lss, name), name)
+    rule = LowSetSpeed()
+    for name in ("send_minus", "minus_state", "minus_press_enabled", "minus_frame", "frame", "_blank", "_goal", "_timer"):
+      self.assertFalse(hasattr(rule, name), name)
+
+  def test_no_flag_left(self):
+    self.assertNotIn("LOW_SET_SPEED_MINUS_PRESS", ToyotaFlagsSP.__members__)
+    self.assertFalse(hasattr(ToyotaSafetyFlagsSP, "LEVER_MINUS"))
+    self.assertEqual(ToyotaFlagsSP.LOW_SET_SPEED_DASH.value, 2 ** 18)  # its bit, now the dash's
+    self.assertEqual(ToyotaSafetyFlagsSP.DASH_SPEED, 0x40)
+
+  def test_no_field_left(self):
+    fields = structs.CarStateSP.__dataclass_fields__
+    self.assertNotIn("cruiseLowMinusPress", fields)
+    self.assertEqual(0, structs.CarStateSP().cruiseLowDash)
+    self.assertIs(int, type(structs.CarStateSP().cruiseLowDash))
+
+  def test_the_old_switch_latches_nothing(self):
+    old = build_interface({**ON, "ToyotaLowSetSpeedMinusPress": True})
+    plain = build_interface(ON)
+    self.assertEqual((plain.CP_SP.flags, plain.CP_SP.safetyParam), (old.CP_SP.flags, old.CP_SP.safetyParam))
+    self.assertEqual(0, old.CP_SP.safetyParam)
+    self.assertFalse(old.CC.low_set_speed_dash)
 
 
 class TestLowSetSpeedCarStart(unittest.TestCase):
   def _latched(self, params, car=CAR, hybrid=True):
     CI = build_interface(params, car, hybrid)
     flags = CI.CP_SP.flags
-    return (bool(flags & ToyotaFlagsSP.LOW_SET_SPEED), bool(flags & ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS),
-            (flags & lss.FLOOR_FLAGS_MASK) >> lss.FLOOR_FLAGS_SHIFT, CI.CP_SP.safetyParam & ToyotaSafetyFlagsSP.LEVER_MINUS)
+    return (bool(flags & ToyotaFlagsSP.LOW_SET_SPEED), bool(flags & ToyotaFlagsSP.LOW_SET_SPEED_DASH),
+            (flags & lss.FLOOR_FLAGS_MASK) >> lss.FLOOR_FLAGS_SHIFT, CI.CP_SP.safetyParam & ToyotaSafetyFlagsSP.DASH_SPEED)
 
   def test_off_by_default(self):
     CI = build_interface({})
-    self.assertEqual((0, 0), (CI.CP_SP.flags & (ToyotaFlagsSP.LOW_SET_SPEED | ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS | lss.FLOOR_FLAGS_MASK),
+    self.assertEqual((0, 0), (CI.CP_SP.flags & (ToyotaFlagsSP.LOW_SET_SPEED | ToyotaFlagsSP.LOW_SET_SPEED_DASH | lss.FLOOR_FLAGS_MASK),
                               CI.CP_SP.safetyParam))
     self.assertIsNone(CI.CS.low_set_speed)
-    self.assertFalse(CI.CC.low_set_speed_minus)
+    self.assertFalse(CI.CC.low_set_speed_dash)
 
   def test_off_when_switched_off(self):
-    self.assertEqual((False, False, 0, 0), self._latched({"ToyotaLowSetSpeed": False, "ToyotaLowSetSpeedFloor": 9, "ToyotaLowSetSpeedMinusPress": True}))
+    self.assertEqual((False, False, 0, 0), self._latched({"ToyotaLowSetSpeed": False, "ToyotaLowSetSpeedFloor": 9, "ToyotaLowSetSpeedDash": True}))
 
   def test_on(self):
     self.assertEqual((True, False, 0, 0), self._latched(ON))
     CI = build_interface(ON)
     self.assertIsNotNone(CI.CS.low_set_speed)
-    self.assertEqual((5, False), (CI.CS.low_set_speed.floor, CI.CS.low_set_speed.minus_press_enabled))
-    self.assertFalse(CI.CC.low_set_speed_minus)
+    self.assertEqual((5, False), (CI.CS.low_set_speed.floor, CI.CS.low_set_speed.dash_enabled))
+    self.assertFalse(CI.CC.low_set_speed_dash)
     self.assertEqual(0, CI.CP_SP.safetyParam)  # the feature itself asks nothing of the panda
 
   def test_the_floor_setting(self):
@@ -2322,52 +2523,52 @@ class TestLowSetSpeedCarStart(unittest.TestCase):
     self.assertEqual(5, build_interface({**ON, "ToyotaLowSetSpeedFloor": None}).CS.low_set_speed.floor)
     self.assertEqual(5, build_interface({**ON, "ToyotaLowSetSpeedFloor": "x"}).CS.low_set_speed.floor)
     self.assertEqual((False, False, 0, 0), self._latched({"ToyotaLowSetSpeed": None, "ToyotaLowSetSpeedFloor": None,
-                                                           "ToyotaLowSetSpeedMinusPress": None}))
-    self.assertEqual((True, False, 0, 0), self._latched({**ON, "ToyotaLowSetSpeedMinusPress": None}))
+                                                           "ToyotaLowSetSpeedDash": None}))
+    self.assertEqual((True, False, 0, 0), self._latched({**ON, "ToyotaLowSetSpeedDash": None}))
     for value in (float("inf"), float("-inf"), float("nan")):
-      self.assertEqual((False, False, 0, 0), self._latched({**ON_PRESS, "ToyotaLowSetSpeed": value}), value)
-      self.assertEqual((True, False, 0, 0), self._latched({**ON_PRESS, "ToyotaLowSetSpeedMinusPress": value}), value)
+      self.assertEqual((False, False, 0, 0), self._latched({**ON_DASH, "ToyotaLowSetSpeed": value}), value)
+      self.assertEqual((True, False, 0, 0), self._latched({**ON_DASH, "ToyotaLowSetSpeedDash": value}), value)
       self.assertEqual(5, build_interface({**ON, "ToyotaLowSetSpeedFloor": value}).CS.low_set_speed.floor, value)
 
   def test_stored_as_text(self):
     self.assertEqual((True, True, 7, 0x40), self._latched({"ToyotaLowSetSpeed": "1", "ToyotaLowSetSpeedFloor": "12",
-                                                           "ToyotaLowSetSpeedMinusPress": "1"}))
+                                                           "ToyotaLowSetSpeedDash": "1"}))
 
-  def test_the_minus_press(self):
-    self.assertEqual((True, True, 0, 0x40), self._latched(ON_PRESS))
-    CI = build_interface(ON_PRESS)
-    self.assertTrue(CI.CS.low_set_speed.minus_press_enabled)
-    self.assertTrue(CI.CC.low_set_speed_minus)
+  def test_the_dash_switch(self):
+    self.assertEqual((True, True, 0, 0x40), self._latched(ON_DASH))
+    CI = build_interface(ON_DASH)
+    self.assertTrue(CI.CS.low_set_speed.dash_enabled)
+    self.assertTrue(CI.CC.low_set_speed_dash)
     self.assertEqual(0x40, CI.CP_SP.safetyParam)
 
-  def test_the_minus_press_alone_is_nothing(self):
-    self.assertEqual((False, False, 0, 0), self._latched({"ToyotaLowSetSpeed": False, "ToyotaLowSetSpeedMinusPress": True}))
+  def test_the_dash_switch_alone_is_nothing(self):
+    self.assertEqual((False, False, 0, 0), self._latched({"ToyotaLowSetSpeed": False, "ToyotaLowSetSpeedDash": True}))
 
   def test_not_with_stock_longitudinal(self):
-    self.assertEqual((False, False, 0, 0), self._latched({**ON_PRESS, "ToyotaEnforceStockLongitudinal": True}))
+    self.assertEqual((False, False, 0, 0), self._latched({**ON_DASH, "ToyotaEnforceStockLongitudinal": True}))
 
   def test_not_on_a_car_that_is_not_a_hybrid(self):
-    self.assertEqual((False, False, 0, 0), self._latched(ON_PRESS, hybrid=False))
+    self.assertEqual((False, False, 0, 0), self._latched(ON_DASH, hybrid=False))
 
   def test_not_before_tss2(self):
-    self.assertEqual((False, False, 0, 0), self._latched(ON_PRESS, car="TOYOTA_COROLLA"))
+    self.assertEqual((False, False, 0, 0), self._latched(ON_DASH, car="TOYOTA_COROLLA"))
     CI = build_interface()  # and the condition on its own
     CP_SP = structs.CarParamsSP()
     CI.CP.flags &= ~ToyotaFlags.TSS2.value
-    _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_PRESS)
+    _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_DASH)
     self.assertEqual((0, 0), (CP_SP.flags, CP_SP.safetyParam))
 
   def test_a_switch_is_on_only_as_1(self):
-    self.assertEqual((False, False, 0, 0), self._latched({**ON_PRESS, "ToyotaLowSetSpeed": 2}))
-    self.assertEqual((True, False, 0, 0), self._latched({**ON_PRESS, "ToyotaLowSetSpeedMinusPress": 2}))
+    self.assertEqual((False, False, 0, 0), self._latched({**ON_DASH, "ToyotaLowSetSpeed": 2}))
+    self.assertEqual((True, False, 0, 0), self._latched({**ON_DASH, "ToyotaLowSetSpeedDash": 2}))
 
   def test_only_on_the_car_it_was_measured_on(self):
     self.assertEqual("TOYOTA_HIGHLANDER_TSS2", lss.MEASURED_CAR)
     for car in ("TOYOTA_RAV4_TSS2", "TOYOTA_RAV4_TSS2_2022", "TOYOTA_CAMRY_TSS2", "LEXUS_RX_TSS2", "TOYOTA_HIGHLANDER"):
-      self.assertEqual((False, False, 0, 0), self._latched(ON_PRESS, car=car), car)
-      CI = build_interface(ON_PRESS, car)
+      self.assertEqual((False, False, 0, 0), self._latched(ON_DASH, car=car), car)
+      CI = build_interface(ON_DASH, car)
       self.assertIsNone(CI.CS.low_set_speed, car)
-      self.assertFalse(CI.CC.low_set_speed_minus, car)
+      self.assertFalse(CI.CC.low_set_speed_dash, car)
 
   def test_not_with_secoc_or_the_gas_interceptor(self):
     CI = build_interface()
@@ -2378,7 +2579,7 @@ class TestLowSetSpeedCarStart(unittest.TestCase):
         CI.CP.flags |= ToyotaFlags.SECOC.value
       else:
         CP_SP.enableGasInterceptor = True
-      _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_PRESS)
+      _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_DASH)
       CI.CP.flags = flags
       self.assertEqual((0, 0), (CP_SP.flags, CP_SP.safetyParam), change)
 
@@ -2386,29 +2587,29 @@ class TestLowSetSpeedCarStart(unittest.TestCase):
     CI = build_interface()
     CP_SP = structs.CarParamsSP()
     CI.CP.pcmCruise = False
-    _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_PRESS)
+    _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_DASH)
     self.assertEqual((0, 0), (CP_SP.flags, CP_SP.safetyParam))
 
-  def test_the_minus_press_needs_the_plain_rx_set(self):
-    # the panda keeps the car's 0x361 frame only with its plain torque RX set: not LTA, not alt brake, not a DSU-less car
+  def test_the_dash_needs_the_plain_rx_set(self):
+    # the panda keeps the car's 0x399 frame only with its plain torque RX set: not LTA, not alt brake, not a DSU-less car
     CI = build_interface()
     base = CI.CP.safetyConfigs[0].safetyParam
     for flag in (ToyotaSafetyFlags.LTA, ToyotaSafetyFlags.ALT_BRAKE):
       CP_SP = structs.CarParamsSP()
       CI.CP.safetyConfigs[0].safetyParam = base | flag.value
-      _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_PRESS)
+      _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_DASH)
       self.assertEqual((ToyotaFlagsSP.LOW_SET_SPEED.value, 0), (CP_SP.flags, CP_SP.safetyParam), flag)
     CI.CP.safetyConfigs[0].safetyParam = base
     CP_SP = structs.CarParamsSP()
     CI.CP.flags |= ToyotaFlags.UNSUPPORTED_DSU.value
-    _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_PRESS)
+    _initialize_toyota_low_set_speed(CI.CP, CP_SP, ON_DASH)
     self.assertEqual((ToyotaFlagsSP.LOW_SET_SPEED.value, 0), (CP_SP.flags, CP_SP.safetyParam))
 
   def test_nothing_else_is_touched(self):
-    plain, on = build_interface({}), build_interface(ON_PRESS)
-    ours = ToyotaFlagsSP.LOW_SET_SPEED | ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS | lss.FLOOR_FLAGS_MASK
+    plain, on = build_interface({}), build_interface(ON_DASH)
+    ours = ToyotaFlagsSP.LOW_SET_SPEED | ToyotaFlagsSP.LOW_SET_SPEED_DASH | lss.FLOOR_FLAGS_MASK
     self.assertEqual(plain.CP_SP.flags, on.CP_SP.flags & ~ours)
-    self.assertEqual(plain.CP_SP.safetyParam, on.CP_SP.safetyParam & ~ToyotaSafetyFlagsSP.LEVER_MINUS)
+    self.assertEqual(plain.CP_SP.safetyParam, on.CP_SP.safetyParam & ~ToyotaSafetyFlagsSP.DASH_SPEED)
     self.assertEqual(plain.CP.safetyConfigs[0].safetyParam, on.CP.safetyConfigs[0].safetyParam)
     self.assertEqual(plain.CP.flags, on.CP.flags)
 
@@ -2419,10 +2620,10 @@ class TestLowSetSpeedCarStart(unittest.TestCase):
     flags = ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD.value | ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES.value
     safety = ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD | ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES | TORQUE_CAP_MASK
     CP_SP.flags, CP_SP.safetyParam = flags, safety
-    _initialize_toyota_low_set_speed(CI.CP, CP_SP, {**ON_PRESS, "ToyotaLowSetSpeedFloor": 9})
-    ours = ToyotaFlagsSP.LOW_SET_SPEED.value | ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS.value | lss.flags_floor_code(9)
+    _initialize_toyota_low_set_speed(CI.CP, CP_SP, {**ON_DASH, "ToyotaLowSetSpeedFloor": 9})
+    ours = ToyotaFlagsSP.LOW_SET_SPEED.value | ToyotaFlagsSP.LOW_SET_SPEED_DASH.value | lss.flags_floor_code(9)
     self.assertEqual(flags | ours, CP_SP.flags)
-    self.assertEqual(safety | ToyotaSafetyFlagsSP.LEVER_MINUS, CP_SP.safetyParam)
+    self.assertEqual(safety | ToyotaSafetyFlagsSP.DASH_SPEED, CP_SP.safetyParam)
 
 
 class TestLowSetSpeedCarState(unittest.TestCase):
@@ -2465,7 +2666,7 @@ class TestLowSetSpeedCarState(unittest.TestCase):
   def test_idle(self):
     _, cs_sp = self._run(10)
     self.assertEqual((False, False, 0., 0., 0), (cs_sp.cruiseLeverMinus, cs_sp.cruiseLeverPlus, cs_sp.cruiseLowSpeed,
-                                                 cs_sp.cruiseLowSpeedCluster, cs_sp.cruiseLowMinusPress))
+                                                 cs_sp.cruiseLowSpeedCluster, cs_sp.cruiseLowDash))
 
   def test_a_click_at_18_is_published(self):
     _, cs_sp = self._run(7 * FRAME_EVERY, minus=True)
@@ -2558,19 +2759,31 @@ class TestLowSetSpeedCarState(unittest.TestCase):
     self.assertEqual((0, 0), (self.CI.CS.low_set_speed.target, self.CI.CS.low_set_speed.stored))
     self.assertEqual(0., cs_sp.cruiseLowSpeedCluster)
 
-  def test_the_press_state_is_published(self):
-    self.CI = build_interface(ON_PRESS)
+  def test_the_dash_number_is_published(self):
+    # with the dash switch: the low speed, once the car's 0x399 says main on and active. _update packs PCM_CRUISE_SM with
+    # UI_SET_SPEED alone (MAIN_ON 0, CRUISE_CONTROL_STATE 0): a frame to show nothing in
+    self.CI = build_interface(ON_DASH)
     self.CI.update([])
     self._run(60)
-    self._click(minus=True)
-    self._click(minus=True)
-    self._run(FRAME_EVERY, plus=True)
-    self.dash = 19
-    _, cs_sp = self._run(6 * FRAME_EVERY, plus=True)
+    _, cs_sp = self._click(minus=True)
     self.assertAlmostEqual(17 * CV.MPH_TO_MS, cs_sp.cruiseLowSpeedCluster, places=5)
-    self.assertEqual(MinusPress.WAITING, cs_sp.cruiseLowMinusPress)
-    _, cs_sp = self._run(lss.MINUS_PRESS_SETTLE_FRAMES + FRAME_EVERY)
-    self.assertEqual(MinusPress.PRESSING, cs_sp.cruiseLowMinusPress)
+    self.assertEqual(0, cs_sp.cruiseLowDash)  # the car's frame says state 0: not one to show a number in
+    self.nanos += 10_000_000
+    _, cs_sp = self.CI.update([(self.nanos, [CanData(lss.SM_ADDR, sm_frame(18), 0)])])
+    self.assertEqual(17, cs_sp.cruiseLowDash)
+    self.assertEqual(sm_frame(17), self.CI.CS.low_set_speed.dash_frame)
+    self.nanos += 10_000_000
+    _, cs_sp = self.CI.update([(self.nanos, [CanData(lss.SM_ADDR, sm_frame(18, state=2), 0)])])  # armed: stop at once
+    self.assertEqual(0, cs_sp.cruiseLowDash)
+    self.assertIsNone(self.CI.CS.low_set_speed.dash_frame)
+
+  def test_the_dash_number_without_its_switch_is_0(self):
+    self._click(minus=True)
+    self.nanos += 10_000_000
+    _, cs_sp = self.CI.update([(self.nanos, [CanData(lss.SM_ADDR, sm_frame(18), 0)])])
+    self.assertAlmostEqual(17 * CV.MPH_TO_MS, cs_sp.cruiseLowSpeedCluster, places=5)
+    self.assertEqual(0, cs_sp.cruiseLowDash)
+    self.assertIsNone(self.CI.CS.low_set_speed.dash_frame)
 
   def test_feature_off_reads_nothing(self):
     CI = build_interface({})
@@ -2578,11 +2791,11 @@ class TestLowSetSpeedCarState(unittest.TestCase):
     for n in range(60):
       _, cs_sp = CI.update([(n * 10_000_000, [CanData(lss.LEVER_ADDR, lever_frame(minus=True), 0)])])
     self.assertEqual((False, False, 0., 0., 0), (cs_sp.cruiseLeverMinus, cs_sp.cruiseLeverPlus, cs_sp.cruiseLowSpeed,
-                                                 cs_sp.cruiseLowSpeedCluster, cs_sp.cruiseLowMinusPress))
+                                                 cs_sp.cruiseLowSpeedCluster, cs_sp.cruiseLowDash))
 
   def test_other_flags_alone_do_not_start_the_rule(self):
-    # the brake-hold switches on, and even the experiment bit and a floor code, with Cruise Below 18 itself off
-    flags = (ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD | ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES | ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS
+    # the brake-hold switches on, and even the dash bit and a floor code, with Cruise Below 18 itself off
+    flags = (ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD | ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES | ToyotaFlagsSP.LOW_SET_SPEED_DASH
              | lss.flags_floor_code(9))
     CI = build_interface({}, flags_sp=flags)
     self.assertIsNone(CI.CS.low_set_speed)
@@ -2637,103 +2850,135 @@ class TestLowSetSpeedCarState(unittest.TestCase):
     self.assertEqual((False, True), (cs_sp.cruiseLeverMinus, cs_sp.cruiseLeverPlus))
     cs_sp = update(lever(minus=True), lever())
     self.assertEqual((False, False), (cs_sp.cruiseLeverMinus, cs_sp.cruiseLeverPlus))  # the later packet's frame is the latest
-    self.assertEqual(lever_frame(), self.CI.CS.low_set_speed.frame)
+    update([CanData(lss.SM_ADDR, sm_frame(30), 0)], [CanData(lss.SM_ADDR, sm_frame(31), 0)])
+    self.assertEqual(sm_frame(31), self.CI.CS.low_set_speed.sm_frame)  # and the 0x399 frames the same way
 
 
 class TestLowSetSpeedCarController(unittest.TestCase):
-  """The comma's own "-" press: one frame, only while the rule asks and openpilot holds the speed with the brake up."""
+  """The comma's number on the dash: the rule's dash_frame on bus 0, every DASH_SEND_EVERY frames, only with openpilot
+  engaged and the dash switch latched."""
 
   def setUp(self):
-    self.CI = build_interface(ON_PRESS)
+    self.CI = build_interface(ON_DASH)
     self.CI.update([])
     self.CC_SP = structs.CarControlSP()
     self.now = 0
     self.rule = self.CI.CS.low_set_speed
-    self.rule.frame = lever_frame()
-    self.rule.send_minus = True
+    self.rule.sm_frame = sm_frame(25)
+    self.rule.dash_show = 14
     out = self.CI.CS.out
     out.gearShifter = structs.CarState.GearShifter.drive
     out.cruiseState.enabled = True
     self.CI.CS.pcm_acc_status = 8
 
-  def _lever_sends(self, CI=None, enabled=True, long_active=True):
+  def _apply(self, CI=None, enabled=True, long_active=True):
     CI = CI or self.CI
     CC = structs.CarControl()
     CC.enabled, CC.longActive = enabled, long_active
     _, msgs = CI.apply(CC.as_reader(), self.CC_SP, self.now)
     self.now += 10_000_000
-    return [(addr, bytes(dat), bus) for addr, dat, bus in msgs if addr == lss.LEVER_ADDR]
+    return msgs
 
-  def test_sends_the_cars_frame_with_minus(self):
-    self.assertEqual([(0x361, lever_frame(minus=True), 0)], self._lever_sends())
+  def _dash_sends(self, CI=None, enabled=True, long_active=True):
+    return [(addr, bytes(dat), bus) for addr, dat, bus in self._apply(CI, enabled, long_active) if addr == lss.SM_ADDR]
 
-  def test_one_frame_per_update_while_asked(self):
-    self.assertEqual(1, len(self._lever_sends()))
-    self.assertEqual(1, len(self._lever_sends()))
-    self.rule.send_minus = False
-    self.assertEqual([], self._lever_sends())
+  def test_sends_the_cars_frame_with_the_low_speed(self):
+    self.assertEqual([(0x399, bytes((0x10, 0x66, 0x00, 14, 0, 0, 0, 0)), 0)], self._dash_sends())
 
-  def test_not_when_the_rule_does_not_ask(self):
-    self.rule.send_minus = False
-    self.assertEqual([], self._lever_sends())
+  def test_only_byte3_is_changed(self):
+    for car in (sm_frame(40, b0_rest=0x0F, b2=0x02, tail=bytes((1, 2, 3, 4))), sm_frame(25, lines=1, state=5)):
+      self.rule.sm_frame = car
+      sends = self._dash_sends()
+      self.assertEqual(1, len(sends))
+      sent = sends[0][1]
+      self.assertEqual(car[:3] + bytes((14,)) + car[4:], sent)
+      for _ in range(lss.DASH_SEND_EVERY - 1):
+        self._apply()
+
+  def test_every_fifth_frame(self):
+    sent = [bool(self._dash_sends()) for _ in range(20)]
+    self.assertEqual([n % 5 == 0 for n in range(20)], sent)  # 20 Hz from the car controller's own frame count
+
+  def test_exactly_the_published_number(self):
+    for shown in (1, 5, 17, 18, 24, 25):
+      self.rule.dash_show = shown
+      sends = self._dash_sends()
+      self.assertEqual(shown, sends[0][1][3], shown)
+      for _ in range(lss.DASH_SEND_EVERY - 1):
+        self.assertEqual([], self._dash_sends())
+
+  def test_not_when_the_rule_shows_nothing(self):
+    self.rule.dash_show = 0
+    self.assertEqual([], [m for _ in range(10) for m in self._dash_sends()])
+
+  def test_not_without_a_frame_of_the_cars(self):
+    for frame in (b"", sm_frame(25)[:7]):
+      self.rule.sm_frame = frame
+      self.assertEqual([], [m for _ in range(10) for m in self._dash_sends()], frame.hex())
 
   def test_not_when_openpilot_is_off(self):
-    self.assertEqual([], self._lever_sends(enabled=False, long_active=False))
+    self.assertEqual([], [m for _ in range(10) for m in self._dash_sends(enabled=False, long_active=False)])
+    self.assertEqual([], [m for _ in range(10) for m in self._dash_sends(enabled=False, long_active=True)])
 
-  def test_not_without_longitudinal_control(self):
-    self.assertEqual([], self._lever_sends(long_active=False))
+  def test_the_accelerator_does_not_stop_it(self):
+    # longActive drops with the accelerator down; the cruise and openpilot stay engaged, and so does the number
+    self.assertEqual(1, len([m for _ in range(5) for m in self._dash_sends(long_active=False)]))
 
   def test_not_with_the_brake_down(self):
+    # the panda ends controls on the brake press itself; CC still says engaged for a few frames, the car's frame here
+    # holds the send back (test_toyota_low_set_speed_lockstep: no refusal at a brake)
     self.CI.CS.out.brakePressed = True
-    self.assertEqual([], self._lever_sends())
+    self.assertEqual([], [m for _ in range(10) for m in self._dash_sends()])
+    self.CI.CS.out.brakePressed = False
+    self.assertEqual(1, len([m for _ in range(5) for m in self._dash_sends()]))
 
-  def test_not_for_a_frame_that_is_not_the_plain_active_one(self):
-    for frame in (lever_frame(active=False), lever_frame(minus=True), lever_frame(plus=True), b""):
-      self.rule.frame = frame
-      self.assertEqual([], self._lever_sends(), frame.hex())
-
-  def test_not_without_the_experiment_switch(self):
+  def test_not_without_the_dash_switch(self):
     CI = build_interface(ON)
     CI.update([])
-    CI.CS.low_set_speed.frame = lever_frame()
-    CI.CS.low_set_speed.send_minus = True
+    CI.CS.low_set_speed.sm_frame = sm_frame(25)
+    CI.CS.low_set_speed.dash_show = 14
     CI.CS.out.gearShifter = structs.CarState.GearShifter.drive
-    self.assertEqual([], self._lever_sends(CI))
+    self.assertEqual([], [m for _ in range(10) for m in self._dash_sends(CI)])
 
   def test_not_with_the_feature_off(self):
     CI = build_interface({})
     CI.update([])
-    self.assertEqual([], self._lever_sends(CI))
+    self.assertEqual([], [m for _ in range(10) for m in self._dash_sends(CI)])
 
-  def test_nothing_else_changes(self):
-    # the same updates with the rule asking and not asking: every other frame is the same, byte for byte
-    other = build_interface(ON_PRESS)
-    other.update([])
-    other.CS.low_set_speed.frame = lever_frame()
-    other.CS.low_set_speed.send_minus = False
-    other.CS.out.gearShifter = structs.CarState.GearShifter.drive
-    other.CS.out.cruiseState.enabled = True
-    other.CS.pcm_acc_status = 8
-    for _ in range(120):
-      CC = structs.CarControl()
-      CC.enabled, CC.longActive = True, True
-      _, with_press = self.CI.apply(CC.as_reader(), self.CC_SP, self.now)
-      _, without = other.apply(CC.as_reader(), self.CC_SP, self.now)
-      self.now += 10_000_000
-      rest = [(a, bytes(d), b) for a, d, b in with_press if a != lss.LEVER_ADDR]
-      self.assertEqual([(a, bytes(d), b) for a, d, b in without], rest)
-      self.assertEqual(len(without) + 1, len(with_press))
-
-  def test_not_when_openpilot_is_off_whatever_longitudinal_says(self):
-    self.assertEqual([], self._lever_sends(enabled=False, long_active=True))
-
-  def test_the_experiment_bit_without_the_feature_sends_nothing(self):
-    # never latched like this at car start; if it ever were, there is no rule to ask and nothing goes out
-    CI = build_interface({}, flags_sp=ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS)
+  def test_the_dash_bit_without_the_feature_sends_nothing(self):
+    # never latched like this at car start; if it ever were, there is no rule to show a number and nothing goes out
+    CI = build_interface({}, flags_sp=ToyotaFlagsSP.LOW_SET_SPEED_DASH)
     CI.update([])
     CI.CS.out.gearShifter = structs.CarState.GearShifter.drive
     self.assertIsNone(CI.CS.low_set_speed)
-    self.assertEqual([], self._lever_sends(CI))
+    self.assertTrue(CI.CC.low_set_speed_dash)
+    self.assertEqual([], [m for _ in range(10) for m in self._dash_sends(CI)])
+
+  def test_no_0x361_is_ever_sent(self):
+    # the r90 "-" press is gone: the car controller sends nothing on the lever's address, whatever the rule holds
+    for CI in (self.CI, build_interface(ON), build_interface({})):
+      CI.update([])
+      CI.CS.out.gearShifter = structs.CarState.GearShifter.drive
+      self.assertEqual([], [m for _ in range(30) for m in self._apply(CI) if m[0] == lss.LEVER_ADDR])
+
+  def test_nothing_else_changes(self):
+    # the same updates with a number shown and without: every other frame is the same, byte for byte
+    other = build_interface(ON_DASH)
+    other.update([])
+    other.CS.low_set_speed.sm_frame = sm_frame(25)
+    other.CS.low_set_speed.dash_show = 0
+    other.CS.out.gearShifter = structs.CarState.GearShifter.drive
+    other.CS.out.cruiseState.enabled = True
+    other.CS.pcm_acc_status = 8
+    for n in range(120):
+      CC = structs.CarControl()
+      CC.enabled, CC.longActive = True, True
+      _, with_dash = self.CI.apply(CC.as_reader(), self.CC_SP, self.now)
+      _, without = other.apply(CC.as_reader(), self.CC_SP, self.now)
+      self.now += 10_000_000
+      rest = [(a, bytes(d), b) for a, d, b in with_dash if a != lss.SM_ADDR]
+      self.assertEqual([(a, bytes(d), b) for a, d, b in without], rest)
+      self.assertEqual(len(without) + (n % lss.DASH_SEND_EVERY == 0), len(with_dash))
 
 
 if __name__ == "__main__":

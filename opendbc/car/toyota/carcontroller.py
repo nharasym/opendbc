@@ -17,7 +17,7 @@ from opendbc.can import CANPacker
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarController
 from opendbc.sunnypilot.car.toyota.gas_interceptor import GasInterceptorCarController
-from opendbc.sunnypilot.car.toyota.low_set_speed import LEVER_ADDR, LEVER_BUS  # HL-FEAT(low-set-speed)
+from opendbc.sunnypilot.car.toyota.low_set_speed import DASH_SEND_EVERY, SM_ADDR, SM_BUS  # HL-FEAT(low-set-speed)
 from opendbc.sunnypilot.car.toyota.torque_cap import (TORQUE_CAP_BASE, TORQUE_CAP_ENDED_STATES, OpposingEase,  # HL-FEAT(torque-cap)
                                                       torque_cap_from_safety_param)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, TSS2_SMOOTH_KI
@@ -127,8 +127,8 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.brake_pressed_prev = False
     self.cc_enabled_prev = False
 
-    # HL-FEAT(low-set-speed): the comma's own "-" press, latched at car start (see low_set_speed.py, MinusPress)
-    self.low_set_speed_minus = bool(self.CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS)
+    # HL-FEAT(low-set-speed): the comma's number on the dash, latched at car start (see low_set_speed.py, THE DASH NUMBER)
+    self.low_set_speed_dash = bool(self.CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED_DASH)
 
     # *** start long control state ***
     self.long_pid = get_long_tune(self.CP, self.params, self.CP_SP)
@@ -519,14 +519,16 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     if self.CP_SP.flags & ToyotaFlagsSP.ENHANCED_BSM:
       can_sends.extend(self.enhanced_bsm.update(CS, self.frame))
 
-    # HL-FEAT(low-set-speed): the comma's own "-" press. While the carstate's rule asks for it, send the car's latest 0x361
-    # frame back with only "-" added, and only with openpilot in control of the speed and the brake up. The panda checks
-    # the same on its own, newer view of the car, and the frame itself (toyota.h). So at an edge (the brake going down, a
-    # cancel) it may refuse a frame this still sends: that frame just does not go out
-    if self.low_set_speed_minus and CS.low_set_speed is not None and CS.low_set_speed.send_minus:
-      lever_frame = CS.low_set_speed.minus_frame
-      if lever_frame is not None and CC.enabled and CC.longActive and not CS.out.brakePressed:
-        can_sends.append(CanData(LEVER_ADDR, lever_frame, LEVER_BUS))
+    # HL-FEAT(low-set-speed): the comma's number on the dash. While the carstate's rule shows one (CarStateSP.cruiseLowDash),
+    # send the car's latest 0x399 frame with only that number in it, at 20 Hz and only with openpilot engaged. The panda
+    # checks the frame against the car's latest one and the engagement on its own, newer view of the car (toyota.h). CC
+    # trails that view by a few frames, so a brake press holds the send back here too: the panda ends controls on the press
+    # itself, before the cruise computer reports the cruise off. At any other edge a refused frame just does not go out
+    if self.low_set_speed_dash and CS.low_set_speed is not None and CC.enabled and not CS.out.brakePressed and \
+       self.frame % DASH_SEND_EVERY == 0:
+      sm_frame = CS.low_set_speed.dash_frame
+      if sm_frame is not None:
+        can_sends.append(CanData(SM_ADDR, sm_frame, SM_BUS))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX

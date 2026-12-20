@@ -369,9 +369,9 @@ typedef struct {
   uint8_t toyota_hold_exit_pending;  // 0x361 samples left in which a RES edge can still claim a brake-free hold exit
   uint8_t toyota_hold_exit_pcm_left; // PCM_CRUISE frames left for that pending exit (the post-exit window by time)
 
-  // HL-FEAT(low-set-speed): the comma's own "-" press, see modes/toyota.h. Written only with toyota_lever_minus set
-  uint8_t toyota_lever_frame[8];     // the car's latest 0x361 frame (bus 0): the comma may send back these bytes with "-" added
-  uint8_t toyota_lever_sends_left;   // sends still allowed for that frame: no more than these without a new frame of the car's
+  // HL-FEAT(low-set-speed): the comma's number on the dash, see modes/toyota.h. Written only with toyota_dash_speed set
+  uint8_t toyota_dash_frame[8];      // the car's latest 0x399 frame (bus 0): the comma may send it back with a lower byte 3
+  uint8_t toyota_dash_sends_left;    // sends still allowed for that frame: no more than these without a new frame of the car's
 
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
@@ -428,7 +428,7 @@ typedef struct {
   int toyota_steer_max;               // HL-FEAT(torque-cap): the LKA torque limit, latched by toyota_init from SP bits 7-12
   bool toyota_brake_hold;             // HL-FEAT(brake-hold): accelerator hand-back from the PCM standstill hold
   bool toyota_brake_hold_res;         // HL-FEAT(brake-hold): RES hand-back as well
-  bool toyota_lever_minus;            // HL-FEAT(low-set-speed): the comma may send the car's 0x361 frame back with "-" added
+  bool toyota_dash_speed;             // HL-FEAT(low-set-speed): the comma may send the car's 0x399 frame back with a lower number
 
   bool volkswagen_longitudinal;
   bool volkswagen_meb_alt_crc;
