@@ -11,10 +11,11 @@ from opendbc.car import Bus, structs
 from opendbc.car.carlog import carlog
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.toyota.values import ToyotaFlags
+from opendbc.car.toyota.values import CAR, ToyotaFlags
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_PUBLISH_FRAMES, BrakeHoldExitRule
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarState
 from opendbc.sunnypilot.car.toyota.low_set_speed import LowSetSpeed, floor_from_flags  # HL-FEAT(low-set-speed)
+from opendbc.sunnypilot.car.toyota.road_sign import RoadSign  # HL-FEAT(stop-sign)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
 
 TRAFFIC_SIGNAL_MAP = {
@@ -54,6 +55,9 @@ class CarStateExt:
     self.low_set_speed: LowSetSpeed | None = None
     if CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED:
       self.low_set_speed = LowSetSpeed(floor_from_flags(CP_SP.flags), bool(CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED_DASH))
+
+    # HL-FEAT(stop-sign): the camera's own stop-sign report (0x36D, raw frames), on the measured car only; read-only
+    self.road_sign: RoadSign | None = RoadSign() if CP.carFingerprint == CAR.TOYOTA_HIGHLANDER_TSS2 else None
 
     """Initialize traffic signal variables"""
     self._tsgn1 = None
@@ -176,6 +180,10 @@ class CarStateExt:
     ret_sp.brakeHoldExitGrant = self.brake_hold_grant_publish > 0
     self.brake_hold_grant_publish = max(self.brake_hold_grant_publish - 1, 0)
 
+  def road_sign_feed(self, can_packets) -> None:
+    """HL-FEAT(stop-sign): the raw frames of this update, before parsing (called from the Toyota CarInterface.update)."""
+    self.road_sign.feed_frames(can_packets)
+
   def low_set_speed_feed(self, can_packets) -> None:
     """HL-FEAT(low-set-speed): the raw frames of this update, before parsing (called from the Toyota CarInterface.update):
     the rule reads every 0x361 sample in arrival order and keeps the car's latest 0x399 frame for the dash number."""
@@ -203,6 +211,10 @@ class CarStateExt:
 
     if self.low_set_speed is not None:  # HL-FEAT(low-set-speed)
       self.update_low_set_speed(ret, ret_sp, cp)
+
+    if self.road_sign is not None:  # HL-FEAT(stop-sign)
+      self.road_sign.update()
+      ret_sp.stopSignCam, ret_sp.roadSignCode = self.road_sign.stop_sign, self.road_sign.code
 
     if self.CP_SP.flags & ToyotaFlagsSP.SMART_DSU:
       self.acc_type = 1
