@@ -1,12 +1,12 @@
 """
-HL-FEAT(low-set-speed): "Cruise Below 18", the comma's own cruise ceiling below the car's lowest set speed.
+HL-FEAT(low-set-speed): "Cruise Below 18", the comma's own cruise ceiling under the car's own number.
 
 The car's cruise takes no set speed below 18 mph: "-" stops at 18, and SET below that lands on 19. openpilot does the
 speed control on this car (the PCM only holds the number, the planner uses it as its ceiling), so the comma can keep a
 lower ceiling of its own under the car's number. This module is that rule: one pure state machine per drive. The Toyota
 carstate feeds it the car's own reports and publishes the result (CarStateSP.cruiseLowSpeed*), and card lowers
 carState.vCruise to it. The low speed is always below the car's own number, and nothing in the rule commands the car
-but the experiment at the end of this text (send_minus, its own switch, off by default).
+but the dash number at the end of this text (dash_frame, its own switch, off by default).
 
 Two of the car's reports say what the driver did with the lever:
   - the dash's set speed number (PCM_CRUISE_SM.UI_SET_SPEED, sent on every change): it moves once for each click the PCM
@@ -17,25 +17,38 @@ Two of the car's reports say what the driver did with the lever:
 So the rule follows the car's number wherever that number moves, and counts lever pulses only where it cannot move: "-"
 with the number already on 18. The numbers below are the dash's whole mph.
 
+Each "+" raises the car's number too, and the gap between the two numbers never closes by itself (SET at 11 leaves the
+car on 19: a gap of 8 for as long as only "+" and "-" are used). So once the comma holds a number it keeps it for the rest
+of that cruise session, above 18 as well, and the car's own number is a hidden upper limit it never reaches.
+(Until r92 "+" up to 18 handed back to the car's own number: on the r92 drive 17 jumped to 26, 31 and 28.)
+
   ENTER  a) a "-" pulse that began with the car's number already on 18: 17.
          b) SET engages the cruise while moving below 18: the speed as the dash numbers it, not below the floor setting.
-         c) RES engages the cruise and a low speed was held when the cruise last went off: that speed again.
+         c) RES engages the cruise and a low speed was held when the cruise last went off: that speed again (now also one
+            of 18 or more).
   SET    with the accelerator down and the car SET_OVER_MPH or more faster than the low speed held, the lever is SET as on
          the car itself, not "-": the speed driven now as in b), and at 18 or faster the car's own number, unless that
-         number is above the speed driven ("+" clicks ran it ahead: handing back to it would speed the car up, and the
-         car itself takes the lever as "-" there). Nearer to the low speed than that it is "-" with the accelerator down
-         too, which is the car's own line: of the logged "-" clicks with the accelerator down it stepped its number down
-         in every one that came less than 3 over that number and took the speed driven in every one that came more than
-         4 over with the pedal well in. With a light pedal it stepped down from 5 to 7 over as well (4 clicks); the rule
-         reads only whether the accelerator is down, not how far, so it takes those as SET.
+         number is above the speed driven ("+" clicks ran it ahead: handing back to it would speed the car up). The
+         number handed back to is whatever the car answers: the speed driven well over the car's number, or its number
+         stepped down by one nearer to it (on 18 it stays 18). Either way it is not above the speed driven, with the
+         driver's foot on the accelerator at that speed: the one hand-back that may raise the ceiling over the comma's
+         number, never over the speed driven. Nearer to the low
+         speed than that it is "-" with the accelerator down too, which is the car's own line: of the logged "-" clicks
+         with the accelerator down it stepped its number down in every one that came less than 3 over that number and
+         took the speed driven in every one that came more than 4 over with the pedal well in. With a light pedal it
+         stepped down from 5 to 7 over as well (4 clicks); the rule reads only whether the accelerator is down, not how
+         far, so it takes those as SET.
   STEP   with a low speed held: down by what the car's number drops under "-", and by one for a "-" pulse (whichever is
-         more, so a click is never counted twice); up by what the car's number rises under "+". Not below the floor.
-         A "-" pulse counts once when it begins and again from its REPEAT_START_SAMPLES-th sample, every
+         more, so a click is never counted twice); up by what the car's number rises under "+" (one per click, the car's
+         jump when "+" is held). Not below the floor, not above DASH_MAX_MPH, and never up to the car's own number (see
+         LEAVE). A "-" pulse counts once when it begins and again from its REPEAT_START_SAMPLES-th sample, every
          REPEAT_EVERY_SAMPLES (about 4 mph per second): a held lever keeps going down, and so do quick clicks. Over the
          logged pulses above 18, where the car's own number gives the answer, that count matched the clicks in 9 of 10
          pulses and was otherwise more often one short than one over: a click too few only asks for another click.
-  LEAVE  "+" reaches 18 (the car's own number takes over), the car's number rises with no "+" and no SET held (the car
-         took a new set speed some other way), SET at 18 or faster or standing, cruise main off, a metric dash.
+  LEAVE  only to a car's number that is not above the low speed, so a hand-back never speeds the car up: the car's
+         number at or below the low speed held (it got down to it some other way: a drop no "-" pulse of the rule's
+         explains), SET at 18 or faster as above, SET standing, cruise main off, a metric dash. The car's number rising
+         with no "+" (the car took a higher set speed some other way) no longer hands back: the low speed stays.
   KEEP   the cruise going off (brake, cancel) keeps the low speed for the next RES. Cruise main off forgets it.
 
 A "-" pulse counts only if at its first sample the cruise was active in a normal state with the car moving (so the press
@@ -50,14 +63,23 @@ LEVER_LATE_FRAMES for the sample and keeps the low speed meanwhile; and a "-" pu
 standing for that long, never from the 18 its own click had just made of 19. The other way round the car may engage only
 as SET is let go: in 2 of 514 SET engages the lever's clear sample came with the engage or three updates ahead of it. So
 the press that engaged the cruise is the lever with a sample down within LEVER_LATE_FRAMES of the engage, before or after.
+A drop of the car's number counts for the "-" pulse whose first sample came with it or before it; one that came ahead of
+its lever sample (the 1 in 540) finds the car's number at the low speed and hands back there, one click short.
 
-THE COMMA'S OWN "-" PRESS (MinusPress; its own switch, off by default; an experiment). The PCM sees the same lever, so each
-"+" also raises the car's number by one. After a "+" that raised it by one, with no try pending (a further "+" drops a
-pending try), the car controller may send the car's latest 0x361 frame back with only the "-" bit added (minus_frame), for
-MINUS_PRESS_FRAMES, to bring the car's number back down. 0x361 is the PCM's
-own report, so the PCM very likely ignores it; the rule therefore checks the number: if it is not back within
-MINUS_PRESS_WATCH_FRAMES the experiment is off for the rest of the drive. The panda allows that one frame and nothing else
-on 0x361 (opendbc/safety/modes/toyota.h, toyota_lever_minus; lockstep test: test_toyota_low_set_speed_lockstep.py).
+THE DASH NUMBER (dash_frame; its own switch, off by default; an experiment). The cluster's set speed comes from 0x399
+(PCM_CRUISE_SM), which the PCM sends on bus 0 every 1.02-1.03 s in the logs and on every change, with no checksum or
+counter: byte0 bit4 MAIN_ON, byte1 low nibble CRUISE_CONTROL_STATE, byte3 UI_SET_SPEED (mph on this car). The cluster
+hides the number with the state armed (2). While a low speed is in force and the car's latest 0x399 says main on and an
+active state (6, and 5, which the logs show only with the cruise active and at 18 mph or faster, and the standstill hold
+states 10 and 11, so the number does not flip to the car's at every stop), the car controller sends
+that frame back every DASH_SEND_EVERY frames with only byte3 changed to the low speed (dash_show, CarStateSP.cruiseLowDash).
+Never above the car's own byte3, never from a frame older than DASH_FRAME_MAX_AGE, and the update the car's own frame
+says anything else (armed after a brake or cancel, main off, a fault) it stops, so the dash goes blank as stock. The panda
+allows that frame and nothing else on 0x399 (opendbc/safety/modes/toyota.h, toyota_dash_speed; lockstep test:
+test_toyota_low_set_speed_lockstep.py). A frame of the car's that changes another byte (the state at a stop, the distance
+lines, the fault bit) can reach the panda while a send built on the frame before is on its way: the panda refuses that one
+send (pandaStates.safetyTxBlocked counts it, nothing acts on it), and the next send is built on the new frame. So a drive
+with the dash number on may show a few refused sends, at stops and distance button presses.
 """
 
 from opendbc.car.common.conversions import Conversions as CV
@@ -71,11 +93,18 @@ LEVER_BUS = 0
 LEVER_LEN = 8
 LEVER_MINUS = 0x10   # byte0 bit4: SET / "-"
 LEVER_PLUS = 0x20    # byte0 bit5: RES / "+"
-# byte0 of the car's frame with cruise main on (bit2) and cruise active (bit1), no lever, going forward: the only frame the
-# comma may send back, and only with "-" added. Every other value in the logs is main off, cruise off, a lever, reverse
-# or the car's cancel transition (bit3: 0x8e)
-LEVER_IDLE = 0x86
-LEVER_IDLE_MINUS = LEVER_IDLE | LEVER_MINUS  # 0x96: what the car itself sends for "-" with the cruise active
+
+# the dash number (see THE DASH NUMBER above): 0x399 PCM_CRUISE_SM, the PCM's own frame on bus 0
+SM_ADDR = 0x399
+SM_BUS = 0
+SM_LEN = 8
+SM_MAIN_ON = 0x10          # byte0 bit4: MAIN_ON
+SM_STATE_MASK = 0x0F       # byte1 low nibble: CRUISE_CONTROL_STATE
+SM_ACTIVE_STATES = (5, 6, 10, 11)  # cruise active (5, 6) and its standstill hold (10, 11); 2 = armed: no number
+SM_SPEED_BYTE = 3          # UI_SET_SPEED, whole mph
+DASH_FRAME_MAX_AGE = 120   # carstate updates (1.2 s): the car's frame comes every 1.02-1.03 s
+DASH_SEND_EVERY = 5        # car controller frames between two sends: 20 Hz
+DASH_SENDS_PER_FRAME = 30  # the panda's allowance per frame of the car's (toyota.h TOYOTA_DASH_SENDS_PER_FRAME): 1.5 s
 
 PCM_MIN_SET_MPH = 18   # the lowest number the car's own cruise takes
 DASH_MAX_MPH = 130     # a number outside PCM_MIN_SET_MPH..DASH_MAX_MPH is not a reading
@@ -114,14 +143,6 @@ ENGAGE_SETTLE_FRAMES = 20       # after the engage the car's number may still ju
 # before
 LEVER_LATE_FRAMES = 15
 
-MINUS_PRESS_SETTLE_FRAMES = 30  # after the last "+" sample, before the comma's own press
-MINUS_PRESS_WAIT_FRAMES = 200   # give up waiting for the lever to settle
-MINUS_PRESS_FRAMES = 30         # length of the comma's own press: a click, shorter than the car's hold threshold
-MINUS_PRESS_WATCH_FRAMES = 150  # from the start of the press: the car's number must be back by then
-# a "-" seen during the comma's own try (press and watch), or this long after it ends, never steps the speed
-MINUS_PRESS_BLANK_FRAMES = 30
-MINUS_PRESS_SEND_AGE = 2        # send in the update a 0x361 frame arrived and in the two after it (three per frame)
-
 AGE_MAX = 10000  # saturating counters
 
 
@@ -147,22 +168,21 @@ def dash_number(v_ego: float) -> int:
   return int(round(number)) if 0 <= number < DASH_MAX_MPH else DASH_MAX_MPH
 
 
-def minus_frame(frame: bytes) -> bytes | None:
-  """The one frame the comma may send for the car's 0x361 frame: the same bytes with SET/"-" added. None unless the car's
-  frame is the plain cruise-active one (LEVER_IDLE). toyota.h applies the same test to the frame it last received."""
-  if len(frame) != LEVER_LEN or frame[0] != LEVER_IDLE:
+def dash_number_shown(frame: bytes, low_mph: int) -> int:
+  """The number the comma may show on the dash for the car's latest 0x399 frame: low_mph, if that frame says main on and an
+  active state and its own number is not below low_mph; 0 = the car's own frame stands. toyota.h allows the frame back with
+  any byte3 from 1 to the car's own, whatever the state: the state is the Python side's own, narrower test."""
+  if len(frame) != SM_LEN or not frame[0] & SM_MAIN_ON or (frame[1] & SM_STATE_MASK) not in SM_ACTIVE_STATES:
+    return 0
+  return int(low_mph) if 1 <= low_mph <= frame[SM_SPEED_BYTE] else 0
+
+
+def dash_frame(frame: bytes, shown: int) -> bytes | None:
+  """The frame the comma sends for the car's latest 0x399 frame: the same bytes with only UI_SET_SPEED replaced. None for
+  nothing shown."""
+  if not shown or len(frame) != SM_LEN:
     return None
-  return bytes((LEVER_IDLE_MINUS,)) + bytes(frame[1:])
-
-
-class MinusPress:
-  """CarStateSP.cruiseLowMinusPress."""
-  IDLE = 0
-  WAITING = 1    # for the driver's "+" to end
-  PRESSING = 2   # the car controller sends minus_frame
-  WATCHING = 3   # press over, the car's number is not back yet
-  WORKED = 4     # the number came back (stays until the next try)
-  NO_EFFECT = 5  # it did not: off for the rest of the drive
+  return bytes(frame[:SM_SPEED_BYTE]) + bytes((shown,)) + bytes(frame[SM_SPEED_BYTE + 1:])
 
 
 class LeverPulse:
@@ -215,23 +235,24 @@ class LeverPulse:
 class LowSetSpeed:
   """One instance per drive, owned by the Toyota carstate: feed_frames() with each update's raw frames, then update()."""
 
-  def __init__(self, floor_mph: int = FLOOR_DEFAULT_MPH, minus_press: bool = False):
+  def __init__(self, floor_mph: int = FLOOR_DEFAULT_MPH, dash: bool = False):
     self.floor = min(max(int(floor_mph), FLOOR_MIN_MPH), FLOOR_MAX_MPH)
-    self.minus_press_enabled = bool(minus_press)
+    self.dash_enabled = bool(dash)
 
     self.target = 0       # the low speed held, 0 = none
     self.stored = 0       # the low speed RES comes back to, kept while the cruise is off
     self.active = False   # target is in force: the cruise is active with a low speed held
 
-    self.frame = b""           # the car's latest 0x361 frame
-    self.frame_age = AGE_MAX   # updates since it arrived (0 = in this update)
+    self.frame_age = AGE_MAX   # updates since the car's latest 0x361 frame arrived (0 = in this update)
     self.minus = False         # that frame's lever bits, as received
     self.plus = False
 
-    self.minus_state = MinusPress.IDLE
-    self.send_minus = False    # the car controller may send minus_frame in this update
+    self.sm_frame = b""            # the car's latest 0x399 frame,
+    self.sm_age = AGE_MAX          # updates since it arrived (0 = in this update)
+    self.dash_show = 0             # the number the car controller shows on the dash in this update, 0 = the car's own
 
     self._frames: list[bytes] = []
+    self._sm_frames: list[bytes] = []
     self._minus = LeverPulse()
     self._plus = LeverPulse()
     self._cruise_prev = False
@@ -243,9 +264,6 @@ class LowSetSpeed:
     self._rise_wait = 0    # and the updates left to see one
     self._dash_prev = 0    # the car's last valid number, 0 = none yet
     self._dash_still = 0   # updates that number has stood still
-    self._goal = 0         # the number the comma's own press should bring back
-    self._timer = 0
-    self._blank = 0
 
   @property
   def low_speed(self) -> float:
@@ -258,21 +276,25 @@ class LowSetSpeed:
     return self.target * CV.MPH_TO_MS if self.active else 0.
 
   @property
-  def minus_frame(self) -> bytes | None:
-    return minus_frame(self.frame)
+  def dash_frame(self) -> bytes | None:
+    """The 0x399 frame the car controller sends in this update (dash_show in the car's latest frame), None = none."""
+    return dash_frame(self.sm_frame, self.dash_show)
 
   def feed_frames(self, can_packets) -> None:
-    """Every frame of one update, [(nanos, [(address, dat, src), ...]), ...], before it is parsed: keeps the 0x361
-    frames the car sent (bus 0; the comma's own sends come back with another source) in arrival order for update()."""
+    """Every frame of one update, [(nanos, [(address, dat, src), ...]), ...], before it is parsed: keeps the 0x361 and
+    0x399 frames the car sent (bus 0; the comma's own sends come back with another source) in arrival order for update()."""
     for _, frames in can_packets:
       for address, dat, src in frames:
         if address == LEVER_ADDR and src == LEVER_BUS and len(dat) == LEVER_LEN:
           self._frames.append(bytes(dat))
+        elif address == SM_ADDR and src == SM_BUS and len(dat) == SM_LEN:
+          self._sm_frames.append(bytes(dat))
 
   def update(self, main_on: bool, cruise_active: bool, pcm_state: int, dash_mph: int | None, v_ego: float,
              standstill: bool, gas_pressed: bool) -> None:
     """One carstate update. dash_mph is the dash's set speed number, None when the dash is metric."""
     frames, self._frames = self._frames, []
+    sm_frames, self._sm_frames = self._sm_frames, []
     usable = bool(main_on) and dash_mph is not None
     cruise_active = bool(cruise_active) and usable
     normal = cruise_active and pcm_state not in PCM_BLOCKED_STATES and not standstill
@@ -284,19 +306,18 @@ class LowSetSpeed:
     self._dash_still = min(self._dash_still + 1, AGE_MAX) if dash == self._dash_prev else 0
     # a number that only just moved may be the answer to the very press whose first sample comes now: no entry from it
     dash_first = dash if self._dash_still >= LEVER_LATE_FRAMES else 0
-    # the state before this update's frames: a pulse that begins in the update the cruise engages is the engaging one. And
-    # a "-" that begins around the comma's own press is never the driver stepping the speed
+    # the state before this update's frames: a pulse that begins in the update the cruise engages is the engaging one
     counts = normal and self._normal_prev
     # with the accelerator down and the car well over the speed held (the low speed, or else the car's own lowest), the
-    # lever is SET, as on the car itself. At 18 or faster a SET is the car's own number, so not when that number is above
-    # the speed driven
+    # lever is SET, as on the car itself. At 18 or faster a SET hands back to the car's own number, so not when that number is
+    # above the speed driven
     number = dash_number(v_ego)
     is_set = (bool(gas_pressed) and number >= (self.target or PCM_MIN_SET_MPH) + SET_OVER_MPH
               and (number < PCM_MIN_SET_MPH or dash <= number))
     for dat in frames:
-      self.frame, self.frame_age = dat, 0
+      self.frame_age = 0
       self.minus, self.plus = bool(dat[0] & LEVER_MINUS), bool(dat[0] & LEVER_PLUS)
-      self._minus.sample(self.minus, dash_first, counts and not self._blank, is_set)
+      self._minus.sample(self.minus, dash_first, counts, is_set)
       self._plus.sample(self.plus, dash_first, counts)
     if self.frame_age > LEVER_TIMEOUT_FRAMES:
       self.minus = self.plus = False
@@ -318,12 +339,19 @@ class LowSetSpeed:
     elif not cruise_active and self._cruise_prev:
       self.stored, self.target = self.target, 0
     elif cruise_active:
-      self._late_lever(v_ego, standstill, dash)
-      self._car_step(car_step, dash)
+      self._late_lever(v_ego, standstill)
+      self._car_step(car_step)
       self._minus_pulse(dash, normal, v_ego)
 
-    self.active = cruise_active and 0 < self.target < PCM_MIN_SET_MPH
-    self._update_minus_press(dash, normal, gas_pressed)
+    if cruise_active and self.target and PCM_MIN_SET_MPH <= dash <= self.target:
+      self.target = self.stored = 0  # the car's number is not above the low speed: handing back cannot speed the car up
+
+    self.active = cruise_active and self.target > 0
+    self.sm_age = min(self.sm_age + 1, AGE_MAX)
+    if sm_frames:
+      self.sm_frame, self.sm_age = sm_frames[-1], 0
+    fresh = self.dash_enabled and self.active and self.sm_age <= DASH_FRAME_MAX_AGE
+    self.dash_show = dash_number_shown(self.sm_frame, self.target) if fresh else 0
     self._cruise_prev, self._normal_prev, self._dash_prev = cruise_active, normal, dash
 
   def _engage(self, v_ego: float, standstill: bool) -> None:
@@ -348,7 +376,7 @@ class LowSetSpeed:
     else:
       self.target, self.stored = (self.target or self.stored if plus and not minus else 0), 0
 
-  def _late_lever(self, v_ego: float, standstill: bool, dash: int) -> None:
+  def _late_lever(self, v_ego: float, standstill: bool) -> None:
     """The lever samples that were not there yet when they were needed (see the module docstring)."""
     if self._engage_wait:  # which press engaged the cruise: the first sample since says so, and no sample is no RES
       self._engage_wait -= 1
@@ -362,10 +390,8 @@ class LowSetSpeed:
         step, self._rise, self._rise_wait = self._rise, 0, 0
         if self.target:
           self._step(step)
-          self._arm_minus_press(step, dash)
       elif not self._rise_wait:
-        self._rise = 0
-        self.target = self.stored = 0  # a higher set speed with no "+": the car's number is the speed again
+        self._rise = 0  # a higher set speed with no "+": only the hidden limit rose, the low speed stays
 
   def _set(self, v_ego: float) -> None:
     """SET: the speed driven now if the dash would number it below 18, else the car's own number."""
@@ -375,11 +401,10 @@ class LowSetSpeed:
     self._rise = self._rise_wait = 0  # a higher number from just before the press was this SET's own, come early
 
   def _step(self, delta: int) -> None:
-    self.target = max(self.target + delta, self.floor)
-    if self.target >= PCM_MIN_SET_MPH:
-      self.target = self.stored = 0  # "+" reached 18: the car's own number takes over
+    """Above 18 as well: the car's own number is the hidden limit (update() hands back to it at the low speed)."""
+    self.target = min(max(self.target + delta, self.floor), DASH_MAX_MPH)
 
-  def _car_step(self, step: int, dash: int) -> None:
+  def _car_step(self, step: int) -> None:
     """The car's own number moved by step. It belongs to a lever only while that lever is down as of its latest sample
     (in the logs all but seven did: six rises were the car's own SET with the accelerator down, and one drop came an
     update ahead of its lever): a click's number that comes ahead of its lever is never given to the click before.
@@ -392,16 +417,13 @@ class LowSetSpeed:
           self._rise_wait = self._rise_wait or LEVER_LATE_FRAMES
       elif self.target:
         self._step(step)
-        self._arm_minus_press(step, dash)
-    elif step < 0 and self.target and not self._blank and self._minus.run and self._minus.first_counts:
-      self._minus.car_steps += -step  # under a "-" pulse that may step the speed: never the engaging press, never in the blank
+    elif step < 0 and self.target and self._minus.run and self._minus.first_counts:
+      self._minus.car_steps += -step  # under a "-" pulse that may step the speed: never the engaging press
 
   def _minus_pulse(self, dash: int, normal: bool, v_ego: float) -> None:
     """Steps down: what the "-" pulse is worth or what the car's number dropped under it, whichever is more. A pulse that
     began as a SET gives the speed driven instead, once."""
     lever = self._minus
-    if self._blank:
-      return
     if lever.first_set:
       if lever.pressed and not lever.applied:
         lever.applied = 1
@@ -416,38 +438,3 @@ class LowSetSpeed:
       if not self.target:
         self.target = PCM_MIN_SET_MPH  # entering: down from the car's own floor
       self._step(-steps)
-
-  def _arm_minus_press(self, step: int, dash: int) -> None:
-    """A "+" moved the car's number up. One up with nothing pending starts a try; anything else drops the pending one."""
-    if not self.minus_press_enabled or self.minus_state == MinusPress.NO_EFFECT:
-      return
-    if step == 1 and self.target and self.minus_state in (MinusPress.IDLE, MinusPress.WORKED):
-      self.minus_state, self._goal, self._timer = MinusPress.WAITING, dash - 1, 0
-    elif self.minus_state in (MinusPress.WAITING, MinusPress.PRESSING, MinusPress.WATCHING):
-      self.minus_state = MinusPress.IDLE
-
-  def _update_minus_press(self, dash: int, normal: bool, gas_pressed: bool) -> None:
-    self.send_minus = False
-    self._blank = max(self._blank - 1, 0)
-    if self.minus_state not in (MinusPress.WAITING, MinusPress.PRESSING, MinusPress.WATCHING):
-      return
-    self._timer += 1
-    if not (normal and self.active) or gas_pressed:
-      self.minus_state = MinusPress.IDLE  # not a verdict: the try is dropped
-    elif self.minus_state == MinusPress.WAITING:
-      if dash != self._goal + 1 or self._minus.since == 0 or self._timer > MINUS_PRESS_WAIT_FRAMES:
-        self.minus_state = MinusPress.IDLE  # the number moved again, the driver's own "-", or the lever never settled
-      elif self._plus.since >= MINUS_PRESS_SETTLE_FRAMES:
-        self.minus_state, self._timer = MinusPress.PRESSING, 0
-    else:
-      self._blank = MINUS_PRESS_BLANK_FRAMES
-      if self._plus.since == 0 or self._minus.since == 0:
-        self.minus_state = MinusPress.IDLE  # the driver's own lever during the try: no verdict either way
-      elif dash <= self._goal:
-        self.minus_state = MinusPress.WORKED
-      elif self._timer > MINUS_PRESS_WATCH_FRAMES:
-        self.minus_state = MinusPress.NO_EFFECT
-      elif self.minus_state == MinusPress.PRESSING and self._timer > MINUS_PRESS_FRAMES:
-        self.minus_state = MinusPress.WATCHING
-      elif self.minus_state == MinusPress.PRESSING:
-        self.send_minus = self.frame_age <= MINUS_PRESS_SEND_AGE and self.minus_frame is not None

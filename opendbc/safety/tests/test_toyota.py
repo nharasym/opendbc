@@ -1282,23 +1282,27 @@ class TestToyotaTorqueCapConfigs(unittest.TestCase):
       self._assert_limit(self._init(both | code_sp), limit, code_sp)
 
 
-# HL-FEAT(low-set-speed): the comma's own "-" press, see opendbc/sunnypilot/car/toyota/low_set_speed.py (MinusPress). The
-# panda keeps the car's latest 0x361 frame and allows that frame back with only SET/"-" added, three times per frame
-LEVER_MINUS = ToyotaSafetyFlagsSP.LEVER_MINUS
-LEVER_TAIL = (0x2A, 0x00, 0x00, 0x56, 28, 27, 0x64)  # bytes 1-7 of a frame like the car's: pedal, set speed, speed, accel
+# HL-FEAT(low-set-speed): the comma's number on the dash, see opendbc/sunnypilot/car/toyota/low_set_speed.py (THE DASH
+# NUMBER). The panda keeps the car's latest 0x399 frame and allows that frame back with only byte3 (the number the cluster
+# shows) lowered, at most 30 times per frame of the car's
+DASH_SPEED = ToyotaSafetyFlagsSP.DASH_SPEED
+DASH_SENDS = 30
+DASH_FRAME = (0x10, 0x66, 0x00, 25, 0x00, 0x00, 0x00, 0x00)  # main on, active, three lines, the car's 25
 
 
-def lever_msg(byte0=0x86, tail=LEVER_TAIL, bus=0, length=8):
-  """0x361 as the car sends it: byte0 0x86 is cruise main on, cruise active, no lever; 0x96 is the same with "-"."""
-  return libsafety_py.make_CANPacket(0x361, bus, bytes((byte0, *tail))[:length])
+def dash_msg(frame=DASH_FRAME, bus=0, length=8, number=None):
+  """0x399 PCM_CRUISE_SM as the car sends it, or with byte3 replaced by number."""
+  dat = bytearray(frame)
+  if number is not None:
+    dat[3] = number
+  return libsafety_py.make_CANPacket(0x399, bus, bytes(dat)[:length])
 
 
-class ToyotaLeverMinusTestBase(TestToyotaSafetyBase):
+class ToyotaDashSpeedTestBase(TestToyotaSafetyBase):
   """Rule tests. Each condition of the allowance has a test that differs from an allowed send in that condition alone
   (mutation.py has no &&/|| mutator, so these negative tests are what shows each condition is needed)."""
 
-  TX_MSGS = TOYOTA_COMMON_TX_MSGS + TOYOTA_COMMON_LONG_TX_MSGS + [[0x361, 0]]
-  RES_IS_READ = False  # with the RES hand-back on as well, byte0 bit 5 of 0x361 is that rule's own input
+  TX_MSGS = TOYOTA_COMMON_TX_MSGS + TOYOTA_COMMON_LONG_TX_MSGS + [[0x399, 0]]
 
   def _pcm_cruise_msg(self, active: bool, state: int = 8, gas: bool = False):
     return self.packer.make_can_msg_safety("PCM_CRUISE", 0, {"CRUISE_ACTIVE": active, "CRUISE_STATE": state, "GAS_RELEASED": not gas})
@@ -1306,25 +1310,28 @@ class ToyotaLeverMinusTestBase(TestToyotaSafetyBase):
   def _state(self):
     return self.safety.safety_a.state
 
-  def _sends_left(self):
-    self.assertEqual(self.safety.safety_a.state.toyota_lever_sends_left, self.safety.safety_b.state.toyota_lever_sends_left)
-    return self.safety.safety_a.state.toyota_lever_sends_left
+  def _ignore_frequency_check_msgs(self):
+    # 0x399 comes at ~1 Hz, under the 10 Hz minimum: exempt from the frequency check (and from liveness)
+    return super()._ignore_frequency_check_msgs() + [dash_msg(DASH_FRAME)]
 
-  def _ready(self, byte0=0x86, tail=LEVER_TAIL):
-    """openpilot engaged and holding the speed: moving, the cruise active, accelerator and brake up, the car's frame in."""
+  def _sends_left(self):
+    self.assertEqual(self.safety.safety_a.state.toyota_dash_sends_left, self.safety.safety_b.state.toyota_dash_sends_left)
+    return self.safety.safety_a.state.toyota_dash_sends_left
+
+  def _ready(self, frame=DASH_FRAME):
+    """openpilot engaged: moving, the cruise active, accelerator and brake up, the car's frame in."""
     self._rx(self._speed_msg(5))
     self._rx(self._user_brake_msg(False))
     self._rx(self._pcm_cruise_msg(True))
     self.assertTrue(self.safety.get_controls_allowed())  # cruise rising edge
-    self.assertTrue(self.safety.get_vehicle_moving())
-    self.assertTrue(self._rx(lever_msg(byte0, tail)))
+    self.assertTrue(self._rx(dash_msg(frame)))
 
-  def _minus(self, tail=LEVER_TAIL, byte0=0x96, bus=0, length=8):
-    return self._tx(lever_msg(byte0, tail, bus, length))
+  def _show(self, number=14, frame=DASH_FRAME, bus=0, length=8):
+    return self._tx(dash_msg(frame, bus, length, number))
 
   def _other_traffic(self):
-    """What else goes by between two lever frames of the car's: its other checked messages in, and the comma's own accel,
-    steer, LTA and HUD sends out."""
+    """What else goes by between two frames of the car's: its other checked messages in, and the comma's own accel, steer,
+    LTA and HUD sends out."""
     for msg in (self._speed_msg(5), self._torque_meas_msg(0), self._pcm_cruise_msg(True), self._user_brake_msg(False),
                 self._acc_state_msg(True), self._lkas_hud_msg(0, 0)):
       self.assertTrue(self._rx(msg))
@@ -1337,33 +1344,33 @@ class ToyotaLeverMinusTestBase(TestToyotaSafetyBase):
     ffi = libsafety_py.ffi
     buf = bytearray(common.state_buffer("safety_a")[:])
     base = ffi.offsetof("SafetyCopy", "state")
-    for field, size in (("toyota_lever_frame", 8), ("toyota_lever_sends_left", 1),
+    for field, size in (("toyota_dash_frame", 8), ("toyota_dash_sends_left", 1),
                         ("rx_status", ffi.sizeof(self.safety.safety_a.state.rx_status))):
       at = base + ffi.offsetof("SafetyState", field)
       buf[at:at + size] = bytes(size)
     return bytes(buf)
 
   def test_setup(self):
-    self.assertTrue(self.safety.safety_a.setup.toyota_lever_minus)
-    self.assertTrue(self.safety.safety_b.setup.toyota_lever_minus)
+    self.assertTrue(self.safety.safety_a.setup.toyota_dash_speed)
+    self.assertTrue(self.safety.safety_b.setup.toyota_dash_speed)
     self.assertEqual(0, self._sends_left())
+    self.assertEqual(bytes(8), bytes(self._state().toyota_dash_frame))
 
-  def test_lever_rx_check_is_liveness_exempt(self):
-    # a missing 0x361 only costs the comma's own press: never seen, or seen and then silent, it must not exit controls
+  def test_dash_rx_check_is_liveness_exempt(self):
+    # a missing 0x399 only costs the comma's number: never seen, or seen and then silent, it must not exit controls
     cfg = self.safety.safety_a.setup.current_safety_config
     addrs = [cfg.rx_checks[i].msg[0].addr for i in range(self.safety.get_rx_checks_len())]
-    self.assertEqual(1, addrs.count(0x361))
-    m = cfg.rx_checks[addrs.index(0x361)].msg[0]
-    self.assertEqual((0, 8), (m.bus, m.len))
-    self.assertTrue(m.ignore_lag_check and m.ignore_checksum and m.ignore_counter and m.ignore_quality_flag)
-    self.assertFalse(m.ignore_frequency_check)
+    self.assertEqual(1, addrs.count(0x399))
+    m = cfg.rx_checks[addrs.index(0x399)].msg[0]
+    self.assertEqual((0, 8, 1), (m.bus, m.len, m.frequency))
+    self.assertTrue(m.ignore_lag_check and m.ignore_frequency_check and m.ignore_checksum and m.ignore_counter and m.ignore_quality_flag)
 
     for seen in (False, True):
       with self.subTest(seen=seen):
         self._reset_safety_hooks()
         if seen:
-          self._rx(lever_msg())
-        for t in (int(1e6), int(12e6)):
+          self._rx(dash_msg())
+        for t in (int(1e6), int(12e6), int(100e6)):
           self.safety.set_timer(t)
           for msg in (self._speed_msg(0), self._torque_meas_msg(0), self._pcm_status_msg(True), self._user_brake_msg(False),
                       self._acc_state_msg(True), self._lkas_hud_msg(0, 0)):
@@ -1373,253 +1380,263 @@ class ToyotaLeverMinusTestBase(TestToyotaSafetyBase):
           self.assertTrue(self.safety.get_controls_allowed())
 
   def test_lda_button_message_staleness_is_harmless(self):
-    # safety_config_valid() wants every check seen once: 0x361 is liveness-exempt like 0x412, so it may then go silent
-    self._rx(lever_msg())
+    # safety_config_valid() wants every check seen once: 0x399 is liveness-exempt like 0x412, so it may then go silent
+    self._rx(dash_msg())
     super().test_lda_button_message_staleness_is_harmless()
 
   def test_rx_reads_only_signal_bits(self):
-    # 0x361 is kept whole (the comma may only send back what the car sent), so every bit of it is read. The generic test
-    # runs on the other RX checked msgs; for 0x361, the kept frame is all that a frame's other bits may change. Bit 5 of
-    # byte0 stays out of it: with the RES hand-back on, that one is a signal the panda reads
+    # 0x399 is kept whole (the comma may only send back what the car sent), so every bit of it is read. The generic test
+    # runs on the other RX checked msgs; for 0x399, the kept frame is all that a frame's bits may change
     builders = self._rx_check_builders
-    self._rx_check_builders = lambda: [b for b in builders() if b[1].addr != 0x361]
-    try:
-      super().test_rx_reads_only_signal_bits()
-    finally:
-      del self._rx_check_builders
-    self.assertEqual(1, len([b for b in self._rx_check_builders() if b[1].addr == 0x361]))
+    self._rx_check_builders = lambda: [b for b in builders() if b[1].addr != 0x399]
+    super().test_rx_reads_only_signal_bits()
+    del self._rx_check_builders
+    self.assertEqual(1, len([b for b in self._rx_check_builders() if b[1].addr == 0x399]))
 
     states, frames = [], []
-    for byte0, tail in ((0x00, (0x00,) * 7), (0xDF, (0xFF,) * 7)):
+    for frame in (bytes(8), b"\xFF" * 8):
       self._reset_safety_hooks()
-      self.assertTrue(self._rx(lever_msg(byte0, tail)))
+      self.assertTrue(self._rx(dash_msg(frame)))
       states.append(self._other_state())
-      frames.append(bytes(self._state().toyota_lever_frame))
+      frames.append(bytes(self._state().toyota_dash_frame))
     self.assertEqual(states[0], states[1])
-    self.assertEqual([bytes(8), bytes((0xDF,)) + b"\xFF" * 7], frames)
+    self.assertEqual([bytes(8), b"\xFF" * 8], frames)
 
-  def test_minus_frame_allowed(self):
+  def test_a_lower_number_is_allowed(self):
     self._ready()
-    self.assertTrue(self._minus())
+    self.assertTrue(self._show(14))
 
-  def test_three_sends_for_each_frame_of_the_car(self):
+  def test_thirty_sends_for_each_frame_of_the_car(self):
     self._ready()
-    self.assertEqual(3, self._sends_left())
-    self.assertEqual([True, True, True, False, False], [self._minus() for _ in range(5)])
+    self.assertEqual(DASH_SENDS, self._sends_left())
+    self.assertEqual([True] * DASH_SENDS + [False, False], [self._show() for _ in range(DASH_SENDS + 2)])
     self.assertEqual(0, self._sends_left())
-    self._rx(lever_msg())
-    self.assertEqual([True, True, True, False], [self._minus() for _ in range(4)])
+    self._rx(dash_msg())
+    self.assertEqual([True] * DASH_SENDS + [False], [self._show() for _ in range(DASH_SENDS + 1)])
 
   def test_only_the_cars_own_frame_refills_the_sends(self):
-    # three for each 0x361 frame whatever else goes by in between, with sends left or with none: no other message of the
+    # thirty for each 0x399 frame whatever else goes by in between, with sends left or with none: no other message of the
     # car's and no send of the comma's own buys another one
     self._ready()
-    for allowed, left in ((True, 2), (True, 1), (True, 0), (False, 0), (False, 0)):
+    for n in range(DASH_SENDS + 3):
       self._other_traffic()
-      self.assertEqual(allowed, self._minus())
+      self.assertEqual(n < DASH_SENDS, self._show())
       self._other_traffic()
-      self.assertEqual(left, self._sends_left())
-    self._rx(lever_msg())
-    self.assertEqual(3, self._sends_left())
-    self.assertTrue(self._minus())
+      self.assertEqual(max(DASH_SENDS - n - 1, 0), self._sends_left())
+    self._rx(dash_msg())
+    self.assertEqual(DASH_SENDS, self._sends_left())
+    self.assertTrue(self._show())
 
   def test_sends_do_not_add_up(self):
     self._ready()
     for _ in range(10):
-      self._rx(lever_msg())
-    self.assertEqual(3, self._sends_left())
-    self.assertEqual([True, True, True, False], [self._minus() for _ in range(4)])
+      self._rx(dash_msg())
+    self.assertEqual(DASH_SENDS, self._sends_left())
+    self.assertEqual([True] * DASH_SENDS + [False], [self._show() for _ in range(DASH_SENDS + 1)])
 
   def test_a_refused_send_uses_nothing_up(self):
     self._ready()
-    self.assertTrue(self._minus())
+    self.assertTrue(self._show())
     for _ in range(5):
-      self.assertFalse(self._minus(byte0=0xA6))
-      self.assertFalse(self._minus(tail=(0,) * 7))
-    self.assertEqual(2, self._sends_left())
-    self.assertEqual([True, True, False], [self._minus() for _ in range(3)])
+      self.assertFalse(self._show(26))
+      self.assertFalse(self._show(0))
+      self.assertFalse(self._show(frame=(0x10, 0x62, 0x00, 25, 0, 0, 0, 0)))
+    self.assertEqual(DASH_SENDS - 1, self._sends_left())
 
   def test_nothing_before_the_cars_first_frame(self):
     self._rx(self._speed_msg(5))
     self._rx(self._pcm_cruise_msg(True))
     self.assertTrue(self.safety.get_controls_allowed())
-    self.assertFalse(self._minus())
-    for byte0 in (0x96, 0x10, 0x00, 0x86):  # nor anything built on the empty frame
-      self.assertFalse(self._minus(tail=(0,) * 7, byte0=byte0), hex(byte0))
+    for number in (0, 1, 14, 25):
+      self.assertFalse(self._show(number), number)
+      self.assertFalse(self._show(number, frame=bytes(8)), number)  # nor anything built on the empty frame
 
   def test_not_without_controls_allowed(self):
     self._ready()
     self.safety.set_controls_allowed(False)
-    self.assertFalse(self._minus())
-    self.assertEqual(3, self._sends_left())
+    self.assertFalse(self._show())
+    self.assertEqual(DASH_SENDS, self._sends_left())
     self.safety.set_controls_allowed(True)
-    self.assertTrue(self._minus())
-
-  def test_not_with_the_accelerator_down(self):
-    self._ready()
-    self._rx(self._pcm_cruise_msg(True, gas=True))
-    self.assertTrue(self.safety.get_controls_allowed())  # the accelerator does not disengage, it only stops longitudinal
-    self.assertFalse(self._minus())
-    self._rx(self._pcm_cruise_msg(True))
-    self.assertTrue(self._minus())
-
-  def test_not_with_the_brake_down(self):
-    self._ready()
-    self._rx(self._user_brake_msg(True))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.safety.set_controls_allowed(True)  # the brake's own exit aside: a braked send is refused by itself
-    self.assertFalse(self._minus())
-    self._rx(self._user_brake_msg(False))
-    self.assertTrue(self._minus())
+    self.assertTrue(self._show())
 
   def test_not_with_the_cruise_off(self):
     self._ready()
     self._rx(self._pcm_cruise_msg(False, 0))
     self.assertFalse(self.safety.get_controls_allowed())
     self.safety.set_controls_allowed(True)  # the falling edge's own exit aside
-    self.assertFalse(self._minus())
+    self.assertFalse(self.safety.get_cruise_engaged_prev())
+    self.assertFalse(self._show())
     self._rx(self._pcm_cruise_msg(True))
-    self.assertTrue(self._minus())
+    self.assertTrue(self._show())
 
-  def test_not_standing(self):
+  def test_not_after_a_brake(self):
+    # the brake ends controls (and on the car the cruise): the number goes with them
+    self._ready()
+    self._rx(self._user_brake_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self._show())
+
+  def test_the_accelerator_does_not_stop_it(self):
+    # controls stay allowed with the accelerator down (only longitudinal stops): the cruise and its number stay
+    self._ready()
+    self._rx(self._pcm_cruise_msg(True, gas=True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_longitudinal_allowed())
+    self.assertTrue(self._show())
+
+  def test_standing_too(self):
     self._ready()
     self._rx(self._speed_msg(0))
     self.assertFalse(self.safety.get_vehicle_moving())
-    self.assertTrue(self.safety.get_controls_allowed())
-    self.assertFalse(self._minus())
-    self._rx(self._speed_msg(5))
-    self.assertTrue(self._minus())
+    self.assertTrue(self._show())
 
   def test_not_with_a_relay_malfunction(self):
     self._ready()
     self.safety.set_relay_malfunction(True)
-    self.assertFalse(self._minus())
+    self.assertFalse(self._show())
 
-  def test_only_for_the_cars_plain_active_frame(self):
-    # the car's frame with a lever on it, the cruise off, cruise main off, reverse, any other bit: nothing goes back
-    self._ready()
-    for byte0 in range(256):
-      if byte0 != 0x86:
-        self._rx(lever_msg(byte0))
-        for sent in sorted({0x96, byte0 | 0x10, byte0}):
-          self.assertFalse(self._minus(byte0=sent), (hex(byte0), hex(sent)))
-    self._rx(lever_msg())
-    self.assertTrue(self._minus())
-
-  def test_only_minus_is_added(self):
-    self._ready()
-    for byte0 in range(256):
-      if byte0 != 0x96:
-        self.assertFalse(self._minus(byte0=byte0), hex(byte0))
-    self.assertEqual(3, self._sends_left())
-    self.assertTrue(self._minus())
+  def test_byte3_from_1_up_to_the_cars_own(self):
+    for car in (0, 1, 18, 25, 130, 255):
+      self._reset_safety_hooks()
+      frame = (0x10, 0x66, 0x00, car, 0, 0, 0, 0)
+      self._ready(frame)
+      allowed = []
+      for n in range(256):
+        self._rx(dash_msg(frame))  # a new frame of the car's for each try: the count is not what this tests
+        allowed += [n] if self._show(n, frame) else []
+      self.assertEqual(list(range(1, car + 1)), allowed, car)
 
   def test_the_other_bytes_are_the_cars(self):
     self._ready()
-    rng = random.Random(0x361)
+    rng = random.Random(0x399)
     for _ in range(25):
-      tail = tuple(rng.randrange(256) for _ in range(7))
-      self._rx(lever_msg(tail=tail))
-      for byte in range(7):
+      frame = tuple(rng.randrange(256) if i != 3 else rng.randrange(2, 256) for i in range(8))
+      self._rx(dash_msg(frame))
+      for byte in (0, 1, 2, 4, 5, 6, 7):
         for bit in range(8):
-          changed = list(tail)
+          changed = list(frame)
           changed[byte] ^= 1 << bit
-          self.assertFalse(self._minus(tail=tuple(changed)), (tail, byte, bit))
-      self.assertEqual(3, self._sends_left())
-      self.assertTrue(self._minus(tail=tail), tail)
+          self.assertFalse(self._show(1, tuple(changed)), (frame, byte, bit))
+      self.assertEqual(DASH_SENDS, self._sends_left())
+      self.assertTrue(self._show(1, frame), frame)
+      self.assertTrue(self._show(frame[3], frame), frame)
 
   def test_a_new_frame_replaces_the_one_before(self):
     self._ready()
-    newer = (0x2B, 0x00, 0x00, 0x56, 28, 28, 0x65)
-    self._rx(lever_msg(tail=newer))
-    self.assertFalse(self._minus())  # built on the frame before
-    self.assertTrue(self._minus(tail=newer))
+    newer = (0x10, 0x46, 0x00, 26, 0, 0, 0, 0)  # two lines now, and 26
+    self._rx(dash_msg(newer))
+    self.assertFalse(self._show(14))  # built on the frame before
+    self.assertTrue(self._show(14, newer))
 
-  def test_the_drivers_own_lever_stops_it(self):
+  def test_the_cars_armed_frame_stops_it(self):
+    # after a brake or cancel the car's own frame says armed (2): a copy still saying active no longer matches
     self._ready()
-    self.assertTrue(self._minus())
-    for byte0 in (0x96, 0xA6, 0x84, 0x94, 0x80):  # "-", "+", cruise off, SET with the cruise off, cruise main off
-      self._rx(lever_msg(byte0))
-      self.assertFalse(self._minus(), hex(byte0))
-    self._rx(lever_msg())
-    self.assertTrue(self._minus())
+    self.assertTrue(self._show())
+    for frame in ((0x10, 0x62, 0x00, 25, 0, 0, 0, 0), (0x00, 0x60, 0x00, 25, 0, 0, 0, 0), (0x10, 0xE6, 0x00, 25, 0, 0, 0, 0)):
+      self._rx(dash_msg(frame))  # armed, main off, the ACC fault bit
+      self.assertFalse(self._show(), frame)
+    self._rx(dash_msg())
+    self.assertTrue(self._show())
 
   def test_the_cars_frame_is_kept_only_from_bus_0_with_8_bytes(self):
     self._rx(self._speed_msg(5))
     self._rx(self._pcm_cruise_msg(True))
-    for msg in (lever_msg(bus=1), lever_msg(bus=2), lever_msg(length=7)):
+    for msg in (dash_msg(bus=1), dash_msg(bus=2), dash_msg(length=7)):
       self._rx(msg)
       self.assertEqual(0, self._sends_left())
-      self.assertEqual(bytes(8), bytes(self._state().toyota_lever_frame))
-      self.assertFalse(self._minus())
-    self._rx(lever_msg())
-    self.assertEqual(bytes((0x86, *LEVER_TAIL)), bytes(self._state().toyota_lever_frame))
-    self.assertEqual(bytes((0x86, *LEVER_TAIL)), bytes(self.safety.safety_b.state.toyota_lever_frame))
+      self.assertEqual(bytes(8), bytes(self._state().toyota_dash_frame))
+      self.assertFalse(self._show())
+    self._rx(dash_msg())
+    self.assertEqual(bytes(DASH_FRAME), bytes(self._state().toyota_dash_frame))
+    self.assertEqual(bytes(DASH_FRAME), bytes(self.safety.safety_b.state.toyota_dash_frame))
 
   def test_sent_only_to_bus_0_with_8_bytes(self):
     self._ready()
-    self.assertFalse(self._minus(bus=1))
-    self.assertFalse(self._minus(bus=2))
-    self.assertFalse(self._minus(length=7))
-    self.assertEqual(3, self._sends_left())
-    self.assertTrue(self._minus())
+    self.assertFalse(self._show(bus=1))
+    self.assertFalse(self._show(bus=2))
+    self.assertFalse(self._show(length=7))
+    self.assertEqual(DASH_SENDS, self._sends_left())
+    self.assertTrue(self._show())
 
   def test_an_init_forgets_the_cars_frame(self):
     self._ready()
     self._reset_safety_hooks()
     self.assertEqual(0, self._sends_left())
+    self.assertEqual(bytes(8), bytes(self._state().toyota_dash_frame))
     self._rx(self._speed_msg(5))
     self._rx(self._pcm_cruise_msg(True))
     self.assertTrue(self.safety.get_controls_allowed())
-    self.assertFalse(self._minus())  # the frame from before the init is not enough
-    self._rx(lever_msg())
-    self.assertTrue(self._minus())
+    self.assertFalse(self._show())  # the frame from before the init is not enough
+    self._rx(dash_msg())
+    self.assertTrue(self._show())
+
+  def test_the_lever_is_never_sent(self):
+    # the r90 "-" press on 0x361 is gone: not in the TX list, whatever the car's lever frame was
+    self._ready()
+    for byte0 in (0x86, 0x96, 0xA6):
+      self._rx(libsafety_py.make_CANPacket(0x361, 0, bytes((byte0, 0x2A, 0, 0, 0x56, 28, 27, 0x64))))
+      self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x361, 0, bytes((0x96, 0x2A, 0, 0, 0x56, 28, 27, 0x64)))))
 
   def test_the_cars_frames_change_nothing_else(self):
-    # no lever frame, and no send of the comma's, touches controls, the cruise edge, MADS or anything else
+    # no frame of the car's, and no send of the comma's, touches controls, the cruise edge, MADS or anything else
     self._ready()
     before = self._other_state()
     rng = random.Random(1)
-    byte0s = (0x86, 0x96, 0x84, 0x80, 0x94) + (() if self.RES_IS_READ else (0xA6, 0xA4))
     for _ in range(200):
-      self._rx(lever_msg(rng.choice(byte0s), tuple(rng.randrange(256) for _ in range(7))))
-      self._minus(tail=tuple(bytes(self._state().toyota_lever_frame)[1:]))
+      self._rx(dash_msg(tuple(rng.randrange(256) for _ in range(8))))
+      kept = bytes(self._state().toyota_dash_frame)
+      self._show(max(kept[3], 1), kept)
     self.assertEqual(before, self._other_state())
     self.assertFalse(self.safety.get_relay_malfunction())
 
   def test_the_cars_frames_are_forwarded_and_no_relay_malfunction(self):
     self._ready()
     for _ in range(50):
-      self._rx(lever_msg())
-      self._rx(lever_msg(0x96))
+      self._rx(dash_msg())
+      self._rx(dash_msg(number=14))
     self.assertFalse(self.safety.get_relay_malfunction())
-    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x361))
-    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x361))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x399))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x399))
 
 
-class TestToyotaLeverMinusSafety(ToyotaLeverMinusTestBase, TestToyotaSafetyTorque):
+class TestToyotaDashSpeedSafety(ToyotaDashSpeedTestBase, TestToyotaSafetyTorque):
   __test__ = True  # TestToyotaSafetyTorque is a parameterized_class template (__test__ = False)
-  SAFETY_PARAM_SP = LEVER_MINUS
+  SAFETY_PARAM_SP = DASH_SPEED
 
 
-class TestToyotaLeverMinusBrakeHoldSafety(ToyotaLeverMinusTestBase, ToyotaBrakeHoldTestBase, TestToyotaSafetyTorque):
-  """Both features on, as on a car with the standstill hand-back: each one's rule tests with the other's flag set."""
+class TestToyotaDashSpeedBrakeHoldSafety(ToyotaDashSpeedTestBase, ToyotaBrakeHoldTestBase, TestToyotaSafetyTorque):
+  """Both features on, as on the Highlander: each one's rule tests with the other's flag set (0x361 and 0x399 checked)."""
   __test__ = True  # TestToyotaSafetyTorque is a parameterized_class template (__test__ = False)
-  SAFETY_PARAM_SP = LEVER_MINUS | BRAKE_HOLD | BRAKE_HOLD_RES
-  RES_IS_READ = True
+  SAFETY_PARAM_SP = DASH_SPEED | BRAKE_HOLD | BRAKE_HOLD_RES
 
-  def test_res_sample_and_kept_frame_from_the_same_message(self):
-    # one 0x361 frame feeds both: the RES hand-back reads bit 5, the lever rule keeps the frame
+  def test_lda_button_message_staleness_is_harmless(self):
+    # both liveness-exempt checks seen once
+    self._rx(libsafety_py.make_CANPacket(0x361, 0, bytes((0x86, 0x2A, 0, 0, 0x56, 28, 27, 0x64))))
+    super().test_lda_button_message_staleness_is_harmless()
+
+  def test_rx_reads_only_signal_bits(self):
+    # the brake-hold base reads 0x361 bit by bit as usual; 0x399 is kept whole (ToyotaDashSpeedTestBase)
+    ToyotaDashSpeedTestBase.test_rx_reads_only_signal_bits(self)
+
+  def test_res_hand_back_with_the_dash_on(self):
+    # 0x361 and 0x399 in the same RX set: a RES exit from the hold is still granted, and the kept 0x399 frame untouched
+    self._rx(dash_msg())
     self._enter_hold()
     self._rx(self._pcm_cruise_msg(True, 11))
     self.assertFalse(self.safety.get_controls_allowed())
-    self._rx(lever_msg(0xA6))  # RES with the brake up: the pending hold exit is granted
+    self._rx(libsafety_py.make_CANPacket(0x361, 0, bytes((0xA6, 0x2A, 0, 0, 0x56, 28, 27, 0x64))))
     self.assertTrue(self.safety.get_controls_allowed())
-    self.assertEqual(bytes((0xA6, *LEVER_TAIL)), bytes(self._state().toyota_lever_frame))
-    self.assertFalse(self._minus())  # and no "-" for a frame with the driver's lever on it
+    self.assertEqual(bytes(DASH_FRAME), bytes(self._state().toyota_dash_frame))
+    self.assertTrue(self._show())
 
 
-class TestToyotaLeverMinusConfigs(unittest.TestCase):
+class TestToyotaDashSpeedAcceleratorHoldSafety(ToyotaDashSpeedTestBase, TestToyotaSafetyTorque):
+  """The dash with the accelerator-only hand-back (no RES path): the 0x399 set without 0x361."""
+  __test__ = True  # TestToyotaSafetyTorque is a parameterized_class template (__test__ = False)
+  SAFETY_PARAM_SP = DASH_SPEED | BRAKE_HOLD
+
+
+class TestToyotaDashSpeedConfigs(unittest.TestCase):
   """Where the flag must be inert, and what it changes where it is live. Like TestToyotaBrakeHoldConfigs, there is no
   setUp: each test sets the safety mode itself."""
 
@@ -1630,46 +1647,42 @@ class TestToyotaLeverMinusConfigs(unittest.TestCase):
   _assert_limit = TestToyotaTorqueCapConfigs._assert_limit
 
   BOTH_HOLD = BRAKE_HOLD | BRAKE_HOLD_RES
-  LIVE = [(73, LEVER_MINUS), (73, LEVER_MINUS | BRAKE_HOLD | BRAKE_HOLD_RES), (73, LEVER_MINUS | BRAKE_HOLD),
-          (73, LEVER_MINUS | BRAKE_HOLD_RES), (73, LEVER_MINUS | TORQUE_CAP_2100), (73, LEVER_MINUS | TORQUE_CAP_CODE_63),
-          (88, LEVER_MINUS)]
-  INERT = [(73 | ToyotaSafetyFlags.STOCK_LONGITUDINAL, LEVER_MINUS), (73 | ToyotaSafetyFlags.SECOC, LEVER_MINUS),
-           (73 | ToyotaSafetyFlags.LTA, LEVER_MINUS), (73 | ToyotaSafetyFlags.ALT_BRAKE, LEVER_MINUS),
-           (73, LEVER_MINUS | ToyotaSafetyFlagsSP.UNSUPPORTED_DSU), (73, LEVER_MINUS | ToyotaSafetyFlagsSP.GAS_INTERCEPTOR),
-           (73 | ToyotaSafetyFlags.STOCK_LONGITUDINAL, LEVER_MINUS | ToyotaSafetyFlagsSP.ENHANCED_BSM),
-           (73 | ToyotaSafetyFlags.LTA, LEVER_MINUS | BRAKE_HOLD | BRAKE_HOLD_RES),
-           (73 | ToyotaSafetyFlags.SECOC | ToyotaSafetyFlags.STOCK_LONGITUDINAL, LEVER_MINUS)]
+  LIVE = [(73, DASH_SPEED), (73, DASH_SPEED | BRAKE_HOLD | BRAKE_HOLD_RES), (73, DASH_SPEED | BRAKE_HOLD),
+          (73, DASH_SPEED | BRAKE_HOLD_RES), (73, DASH_SPEED | TORQUE_CAP_2100), (73, DASH_SPEED | TORQUE_CAP_CODE_63),
+          (88, DASH_SPEED)]
+  INERT = [(73 | ToyotaSafetyFlags.STOCK_LONGITUDINAL, DASH_SPEED), (73 | ToyotaSafetyFlags.SECOC, DASH_SPEED),
+           (73 | ToyotaSafetyFlags.LTA, DASH_SPEED), (73 | ToyotaSafetyFlags.ALT_BRAKE, DASH_SPEED),
+           (73, DASH_SPEED | ToyotaSafetyFlagsSP.UNSUPPORTED_DSU), (73, DASH_SPEED | ToyotaSafetyFlagsSP.GAS_INTERCEPTOR),
+           (73 | ToyotaSafetyFlags.STOCK_LONGITUDINAL, DASH_SPEED | ToyotaSafetyFlagsSP.ENHANCED_BSM),
+           (73 | ToyotaSafetyFlags.LTA, DASH_SPEED | BRAKE_HOLD | BRAKE_HOLD_RES),
+           (73 | ToyotaSafetyFlags.SECOC | ToyotaSafetyFlags.STOCK_LONGITUDINAL, DASH_SPEED)]
 
   def _setup(self, param, param_sp):
     """After an init: (the setup flag, the TX list, the RX checked addresses)."""
     safety = libsafety_py.libsafety
     safety.set_current_safety_param_sp(param_sp)
     safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
-    self.assertEqual(safety.safety_a.setup.toyota_lever_minus, safety.safety_b.setup.toyota_lever_minus)
+    self.assertEqual(safety.safety_a.setup.toyota_dash_speed, safety.safety_b.setup.toyota_dash_speed)
     cfg = safety.safety_a.setup.current_safety_config
     tx = [(m.addr, m.bus, m.len, bool(m.check_relay), bool(m.disable_static_blocking)) for m in (cfg.tx_msgs[i] for i in range(cfg.tx_msgs_len))]
     rx = [tuple(m.addr for m in cfg.rx_checks[i].msg) for i in range(cfg.rx_checks_len)]
-    flag = bool(safety.safety_a.setup.toyota_lever_minus)
+    flag = bool(safety.safety_a.setup.toyota_dash_speed)
     safety.set_current_safety_param_sp(0)
     return flag, tx, rx
 
-  def _sends(self, param, param_sp):
-    """Whether the "-" frame goes out with everything the rule asks for in place: moving, the car's frame in, controls
-    allowed, the cruise engaged, pedals up. The last three are set directly, as these configs read them from different msgs."""
+  def _sends(self, param, param_sp, n=DASH_SENDS + 1):
+    """Whether the lowered frame goes out with everything the rule asks for in place: the car's frame in, controls
+    allowed, the cruise engaged. The last two are set directly, as these configs read them from different msgs."""
     safety = libsafety_py.libsafety
-    packer = CANPackerSafety("toyota_nodsu_pt_generated")
     safety.init_tests()
     safety.set_current_safety_param_sp(param_sp)
     safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
-    safety.safety_rx_hook(packer.make_can_msg_safety("WHEEL_SPEEDS", 0, {f"WHEEL_SPEED_{w}": 18. for w in ("FR", "FL", "RR", "RL")}))
-    self.assertTrue(safety.get_vehicle_moving(), (param, param_sp))
-    safety.safety_rx_hook(lever_msg())
+    safety.safety_rx_hook(dash_msg())
     safety.set_controls_allowed(True)
     safety.set_cruise_engaged_prev(True)
-    self.assertFalse(safety.get_gas_pressed_prev() or safety.get_brake_pressed_prev(), (param, param_sp))
-    kept = safety.safety_a.state.toyota_lever_sends_left
-    self.assertEqual(3 if safety.safety_a.setup.toyota_lever_minus else 0, kept, (param, param_sp))  # no frame is kept without the flag
-    sent = [bool(safety.safety_tx_hook(lever_msg(0x96))) for _ in range(4)]
+    kept = safety.safety_a.state.toyota_dash_sends_left
+    self.assertEqual(DASH_SENDS if safety.safety_a.setup.toyota_dash_speed else 0, kept, (param, param_sp))  # no frame without the flag
+    sent = [bool(safety.safety_tx_hook(dash_msg(number=14))) for _ in range(n)]
     self.assertFalse(safety.safety_redundancy_fault, (param, param_sp))
     safety.set_current_safety_param_sp(0)
     return sent
@@ -1683,7 +1696,7 @@ class TestToyotaLeverMinusConfigs(unittest.TestCase):
     safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
     copy_a = bytearray(common.state_buffer("safety_a")[:])
     self.assertEqual(bytes(copy_a), common.state_buffer("safety_b")[:])
-    sizes = {"current_safety_param_sp": ffi.sizeof("uint16_t"), "toyota_lever_minus": ffi.sizeof("bool"),
+    sizes = {"current_safety_param_sp": ffi.sizeof("uint16_t"), "toyota_dash_speed": ffi.sizeof("bool"),
              "current_safety_config": ffi.sizeof("safety_config")}
     for field in blank:
       at = ffi.offsetof("SafetyCopy", "setup") + ffi.offsetof("SafetySetup", field)
@@ -1692,107 +1705,109 @@ class TestToyotaLeverMinusConfigs(unittest.TestCase):
     return bytes(copy_a)
 
   def test_flag_bit(self):
-    self.assertEqual(0x40, LEVER_MINUS)
-    self.assertEqual(1500, torque_cap_from_safety_param(LEVER_MINUS))  # outside the torque limit's code
+    self.assertEqual(0x40, DASH_SPEED)
+    self.assertEqual(1500, torque_cap_from_safety_param(DASH_SPEED))  # outside the torque limit's code
     for other in (ToyotaSafetyFlagsSP.UNSUPPORTED_DSU, ToyotaSafetyFlagsSP.GAS_INTERCEPTOR, ToyotaSafetyFlagsSP.ENHANCED_BSM,
                   BRAKE_HOLD, BRAKE_HOLD_RES, TORQUE_CAP_CODE_63):
-      self.assertEqual(0, LEVER_MINUS & other, other)
+      self.assertEqual(0, DASH_SPEED & other, other)
+    self.assertFalse(hasattr(ToyotaSafetyFlagsSP, "LEVER_MINUS"))  # the r90 "-" press's name for the bit is gone
 
   def test_live(self):
     for param, param_sp in self.LIVE:
       flag, tx, rx = self._setup(param, param_sp)
       self.assertTrue(flag, (param, param_sp))
-      self.assertEqual([(0x361, 0, 8, False, False)], [m for m in tx if m[0] == 0x361], (param, param_sp))
-      self.assertEqual(1, len([r for r in rx if 0x361 in r]), (param, param_sp))
-      self.assertEqual([True, True, True, False], self._sends(param, param_sp), (param, param_sp))
+      self.assertEqual([(0x399, 0, 8, False, False)], [m for m in tx if m[0] == 0x399], (param, param_sp))
+      self.assertEqual([], [m for m in tx if m[0] == 0x361], (param, param_sp))
+      self.assertEqual(1, len([r for r in rx if 0x399 in r]), (param, param_sp))
+      self.assertEqual([True] * DASH_SENDS + [False], self._sends(param, param_sp), (param, param_sp))
 
   def test_off_without_the_flag(self):
     for param, param_sp in self.LIVE:
-      param_sp &= ~LEVER_MINUS
+      param_sp &= ~DASH_SPEED
       flag, tx, rx = self._setup(param, param_sp)
       self.assertFalse(flag, (param, param_sp))
-      self.assertEqual([], [m for m in tx if m[0] == 0x361], (param, param_sp))
+      self.assertEqual([], [m for m in tx if m[0] in (0x399, 0x361)], (param, param_sp))
+      self.assertEqual([], [r for r in rx if 0x399 in r], (param, param_sp))
       res_path = (param_sp & self.BOTH_HOLD) == self.BOTH_HOLD  # the RES hand-back has its own use for 0x361
       self.assertEqual(int(res_path), len([r for r in rx if 0x361 in r]), (param, param_sp))
-      self.assertEqual([False] * 4, self._sends(param, param_sp), (param, param_sp))
+      self.assertEqual([False] * 3, self._sends(param, param_sp, 3), (param, param_sp))
 
   def test_inert(self):
     # stock longitudinal, SecOC, the gas interceptor, LTA, the alt brake msg and a DSU-less car: the flag does nothing
     for param, param_sp in self.INERT:
       flag, tx, rx = self._setup(param, param_sp)
       self.assertFalse(flag, (param, param_sp))
-      self.assertEqual([], [m for m in tx if m[0] == 0x361], (param, param_sp))
-      self.assertEqual([], [r for r in rx if 0x361 in r], (param, param_sp))
-      self.assertEqual([False] * 4, self._sends(param, param_sp), (param, param_sp))
+      self.assertEqual([], [m for m in tx if m[0] in (0x399, 0x361)], (param, param_sp))
+      self.assertEqual([], [r for r in rx if 0x399 in r], (param, param_sp))
+      self.assertEqual([False] * 3, self._sends(param, param_sp, 3), (param, param_sp))
 
   def test_inert_flag_changes_nothing_at_all(self):
     for param, param_sp in self.INERT:
-      without = self._snapshot(param, param_sp & ~LEVER_MINUS, ("current_safety_param_sp",))
+      without = self._snapshot(param, param_sp & ~DASH_SPEED, ("current_safety_param_sp",))
       self.assertEqual(without, self._snapshot(param, param_sp, ("current_safety_param_sp",)), (param, param_sp))
-      self.assertEqual(self._setup(param, param_sp & ~LEVER_MINUS), self._setup(param, param_sp), (param, param_sp))
+      self.assertEqual(self._setup(param, param_sp & ~DASH_SPEED), self._setup(param, param_sp), (param, param_sp))
 
   def test_live_flag_changes_only_its_own_setup(self):
     # the flag, and the TX list and RX checks it selects. Everything else init leaves as without it
-    blank = ("current_safety_param_sp", "toyota_lever_minus", "current_safety_config")
+    blank = ("current_safety_param_sp", "toyota_dash_speed", "current_safety_config")
     for param, param_sp in self.LIVE:
-      without = self._snapshot(param, param_sp & ~LEVER_MINUS, blank)
+      without = self._snapshot(param, param_sp & ~DASH_SPEED, blank)
       self.assertEqual(without, self._snapshot(param, param_sp, blank), (param, param_sp))
 
-  def test_tx_list_is_the_longitudinal_one_plus_the_lever(self):
+  def test_tx_list_is_the_longitudinal_one_plus_0x399(self):
     for param, param_sp in self.LIVE:
       _, tx, _ = self._setup(param, param_sp)
-      _, tx_without, _ = self._setup(param, param_sp & ~LEVER_MINUS)
-      self.assertEqual(tx_without + [(0x361, 0, 8, False, False)], tx, (param, param_sp))
+      _, tx_without, _ = self._setup(param, param_sp & ~DASH_SPEED)
+      self.assertEqual(tx_without + [(0x399, 0, 8, False, False)], tx, (param, param_sp))
 
-  def test_rx_checks_are_the_res_hand_backs(self):
-    # the plain torque set plus the liveness-exempt 0x361 check: the same list the RES hand-back uses
+  def test_rx_checks_are_the_plain_or_res_sets_plus_0x399(self):
     _, _, plain = self._setup(73, 0)
     _, _, res = self._setup(73, self.BOTH_HOLD)
     self.assertEqual(plain + [(0x361, 0, 0)], res)
     for param, param_sp in self.LIVE:
       if param == 73:
-        self.assertEqual(res, self._setup(param, param_sp)[2], (param, param_sp))
+        base = res if (param_sp & self.BOTH_HOLD) == self.BOTH_HOLD else plain
+        self.assertEqual(base + [(0x399, 0, 0)], self._setup(param, param_sp)[2], (param, param_sp))
 
   def test_the_other_features_with_the_flag(self):
     both = self.BOTH_HOLD
-    self.assertEqual((True, True), self._setup_flags(73, both | LEVER_MINUS))
-    self.assertEqual((True, False), self._setup_flags(73, BRAKE_HOLD | LEVER_MINUS))
-    self.assertEqual((False, False), self._setup_flags(73, LEVER_MINUS))
-    self.assertEqual([True, True], self._grants(73, both | LEVER_MINUS))
-    self.assertEqual([True, False], self._grants(73, BRAKE_HOLD | LEVER_MINUS))
-    self.assertEqual([False, False], self._grants(73, LEVER_MINUS))
+    self.assertEqual((True, True), self._setup_flags(73, both | DASH_SPEED))
+    self.assertEqual((True, False), self._setup_flags(73, BRAKE_HOLD | DASH_SPEED))
+    self.assertEqual((False, False), self._setup_flags(73, DASH_SPEED))
+    self.assertEqual([True, True], self._grants(73, both | DASH_SPEED))
+    self.assertEqual([True, False], self._grants(73, BRAKE_HOLD | DASH_SPEED))
+    self.assertEqual([False, False], self._grants(73, DASH_SPEED))
     for code_sp, limit in ((0, 1500), (TORQUE_CAP_2100, 2100), (TORQUE_CAP_3800, 3800), (TORQUE_CAP_CODE_63, 1500)):
-      self._assert_limit(self._init(LEVER_MINUS | code_sp), limit, code_sp)
-      self._assert_limit(self._init(LEVER_MINUS | both | code_sp), limit, code_sp)
+      self._assert_limit(self._init(DASH_SPEED | code_sp), limit, code_sp)
+      self._assert_limit(self._init(DASH_SPEED | both | code_sp), limit, code_sp)
 
   def test_no_frame_is_kept_without_the_flag(self):
-    # the RES hand-back reads the same 0x361 frames: with only that feature on, nothing is kept and nothing may be sent
+    # with only the brake hold on (0x361 checked, 0x399 not), nothing is kept and nothing may be sent
     safety = libsafety_py.libsafety
-    for param_sp in (self.BOTH_HOLD, self.BOTH_HOLD | TORQUE_CAP_2100):
+    for param_sp in (self.BOTH_HOLD, self.BOTH_HOLD | TORQUE_CAP_2100, 0):
       safety.init_tests()
       safety.set_current_safety_param_sp(param_sp)
       safety.set_safety_hooks(CarParams.SafetyModel.toyota, 73)
-      before = bytes(safety.safety_a.state.toyota_lever_frame)
-      for byte0 in (0x86, 0x96, 0xA6, 0x84):
-        self.assertTrue(safety.safety_rx_hook(lever_msg(byte0, (0x11,) * 7)))
-        self.assertEqual(0, safety.safety_a.state.toyota_lever_sends_left, param_sp)
-        self.assertEqual(0, safety.safety_b.state.toyota_lever_sends_left, param_sp)
-        self.assertEqual(before, bytes(safety.safety_a.state.toyota_lever_frame), param_sp)
+      for frame in (DASH_FRAME, (0x10, 0x62, 0, 40, 0, 0, 0, 0)):
+        safety.safety_rx_hook(dash_msg(frame))
+        self.assertEqual(0, safety.safety_a.state.toyota_dash_sends_left, param_sp)
+        self.assertEqual(0, safety.safety_b.state.toyota_dash_sends_left, param_sp)
+        self.assertEqual(bytes(8), bytes(safety.safety_a.state.toyota_dash_frame), param_sp)
       safety.set_current_safety_param_sp(0)
 
   def test_reinit_never_keeps_the_flag(self):
-    for param_sp, live in ((LEVER_MINUS, True), (0, False), (LEVER_MINUS | self.BOTH_HOLD, True), (self.BOTH_HOLD, False),
-                           (LEVER_MINUS, True)):
+    for param_sp, live in ((DASH_SPEED, True), (0, False), (DASH_SPEED | self.BOTH_HOLD, True), (self.BOTH_HOLD, False),
+                           (DASH_SPEED, True)):
       self.assertEqual(live, self._setup(73, param_sp)[0], param_sp)
-      self.assertEqual([True, True, True, False] if live else [False] * 4, self._sends(73, param_sp), param_sp)
+      self.assertEqual([True] * DASH_SENDS + [False] if live else [False] * (DASH_SENDS + 1), self._sends(73, param_sp), param_sp)
 
     # through another safety mode and back to Toyota without the flag
     safety = libsafety_py.libsafety
-    safety.set_current_safety_param_sp(LEVER_MINUS)
+    safety.set_current_safety_param_sp(DASH_SPEED)
     safety.set_safety_hooks(CarParams.SafetyModel.toyota, 73)
     safety.set_current_safety_param_sp(0)
     safety.set_safety_hooks(CarParams.SafetyModel.noOutput, 0)
-    self.assertEqual([False] * 4, self._sends(73, 0))
+    self.assertEqual([False] * 3, self._sends(73, 0, 3))
 
 
 if __name__ == "__main__":

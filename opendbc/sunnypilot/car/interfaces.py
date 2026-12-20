@@ -256,8 +256,8 @@ def _initialize_toyota_low_set_speed(CP: structs.CarParams, CP_SP: structs.CarPa
   setting (a 4-bit code in CarParamsSP.flags bits 24-27) for the carstate, so the rule is fixed for the whole drive. Only
   where the car's lever and set speed were measured: the Highlander TSS2 hybrid (MEASURED_CAR) with openpilot longitudinal
   under the PCM's own cruise, no SecOC, no gas interceptor. Every other car stays as it is with the switch on.
-  ToyotaLowSetSpeedMinusPress, the comma's own "-" press, is latched only on top of that, for the car controller and
-  (through safetyParam) the panda, and only with the panda's plain torque RX set, the one that carries the 0x361 check
+  ToyotaLowSetSpeedDash, the comma's number on the dash, is latched only on top of that, for the car controller and
+  (through safetyParam) the panda, and only with the panda's plain torque RX set, the one that carries the 0x399 check
   (res_hand_back_supported: no LTA, no alt brake, no DSU-less car)."""
   if _low_set_speed_param(params_dict, "ToyotaLowSetSpeed") != 1:
     return
@@ -271,9 +271,9 @@ def _initialize_toyota_low_set_speed(CP: structs.CarParams, CP_SP: structs.CarPa
   floor = _low_set_speed_param(params_dict, "ToyotaLowSetSpeedFloor", FLOOR_DEFAULT_MPH)
   CP_SP.flags |= ToyotaFlagsSP.LOW_SET_SPEED.value | flags_floor_code(floor)
 
-  if _low_set_speed_param(params_dict, "ToyotaLowSetSpeedMinusPress") == 1 and res_hand_back_supported(CP):
-    CP_SP.flags |= ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS.value
-    CP_SP.safetyParam |= ToyotaSafetyFlagsSP.LEVER_MINUS
+  if _low_set_speed_param(params_dict, "ToyotaLowSetSpeedDash") == 1 and res_hand_back_supported(CP):
+    CP_SP.flags |= ToyotaFlagsSP.LOW_SET_SPEED_DASH.value
+    CP_SP.safetyParam |= ToyotaSafetyFlagsSP.DASH_SPEED
 
 
 def _initialize_toyota_torque_cap(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:

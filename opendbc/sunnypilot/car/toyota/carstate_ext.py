@@ -53,7 +53,7 @@ class CarStateExt:
     # with the setting latched at car start; fed with each update's raw frames like the brake-hold rule (low_set_speed_feed)
     self.low_set_speed: LowSetSpeed | None = None
     if CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED:
-      self.low_set_speed = LowSetSpeed(floor_from_flags(CP_SP.flags), bool(CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED_MINUS_PRESS))
+      self.low_set_speed = LowSetSpeed(floor_from_flags(CP_SP.flags), bool(CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED_DASH))
 
     """Initialize traffic signal variables"""
     self._tsgn1 = None
@@ -178,12 +178,13 @@ class CarStateExt:
 
   def low_set_speed_feed(self, can_packets) -> None:
     """HL-FEAT(low-set-speed): the raw frames of this update, before parsing (called from the Toyota CarInterface.update):
-    the rule reads every 0x361 sample in arrival order and keeps the latest whole frame for the comma's own "-" press."""
+    the rule reads every 0x361 sample in arrival order and keeps the car's latest 0x399 frame for the dash number."""
     self.low_set_speed.feed_frames(can_packets)
 
   def update_low_set_speed(self, ret: structs.CarState, ret_sp: structs.CarStateSP, cp: CANParser) -> None:
     """HL-FEAT(low-set-speed): one update of the rule on the car's own reports; what it holds is published for card (the
-    ceiling), the UI (the red MAX box) and the drive logs. The car controller reads the rule itself for the "-" press."""
+    ceiling), the UI (the red MAX box) and the drive logs. The car controller sends the rule's dash_frame, which carries
+    exactly the published cruiseLowDash."""
     rule = self.low_set_speed
     miles = cp.vl["BODY_CONTROL_STATE_2"]["UNITS"] in (3, 4)  # 1 and 2 are km; 0 is no reading yet: no number to trust either
     rule.update(main_on=ret.cruiseState.available, cruise_active=ret.cruiseState.enabled, pcm_state=self.pcm_acc_status,
@@ -191,7 +192,7 @@ class CarStateExt:
                 standstill=ret.standstill, gas_pressed=ret.gasPressed)
     ret_sp.cruiseLeverMinus, ret_sp.cruiseLeverPlus = rule.minus, rule.plus
     ret_sp.cruiseLowSpeed, ret_sp.cruiseLowSpeedCluster = rule.low_speed, rule.low_speed_cluster
-    ret_sp.cruiseLowMinusPress = rule.minus_state
+    ret_sp.cruiseLowDash = rule.dash_show
 
   def update_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
     cp = can_parsers[Bus.pt]
