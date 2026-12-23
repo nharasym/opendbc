@@ -221,7 +221,9 @@ BO_ 921 PCM_CRUISE_SM: 8 XXX
  SG_ UI_SET_SPEED : 31|8@0+ (1,0) [0|255] "" XXX
 
 BO_ 944 AIR_CONDITIONER_2: 8 XXX
+ SG_ OUTSIDE_TEMP_RAW : 31|8@0+ (1,0) [0|255] "" XXX
  SG_ WINDSCREEN_DEFOG : 43|1@0+ (1,0) [0|1] "" XXX
+ SG_ OUTSIDE_TEMP_HALF : 44|1@0+ (1,0) [0|1] "" XXX
 
 BO_ 951 ESP_CONTROL: 8 ESP
  SG_ TC_DISABLED : 13|1@0+ (1,0) [0|1] "" XXX
@@ -482,6 +484,8 @@ CM_ SG_ 865 ACC_FAULTED "1 when ACC is faulted and the PCM disallows engagement.
 CM_ SG_ 898 AIR_CONDITIONER_STATE "very difficult to parse with some air register motors operating without user-inputs";
 CM_ SG_ 921 UI_SET_SPEED "set speed shown in the vehicle's UI with the vehicle's unit";
 CM_ SG_ 921 TEMP_ACC_FAULTED "1 when the UI is displaying or playing fault-related alerts or sounds. Also 1 when pressing main on.";
+CM_ SG_ 944 OUTSIDE_TEMP_RAW "HL-FEAT(weather-caution): the dash outside temperature, whole degrees C above a zero point that is not on the bus (reference name ACN_AMB); the offset lives in opendbc/sunnypilot/car/toyota/outside_temp.py";
+CM_ SG_ 944 OUTSIDE_TEMP_HALF "HL-FEAT(weather-caution): 1 adds half a degree to OUTSIDE_TEMP_RAW (reference name AC_AMB05)";
 CM_ SG_ 951 BRAKE_LIGHTS_ACC "brake lights when ACC commands decel";
 CM_ SG_ 956 GEAR "on 6MT, only R shows.";
 CM_ SG_ 1009 UI_SET_SPEED "units seem to be whatever the car is set to";

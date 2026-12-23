@@ -230,3 +230,8 @@ class CarStateSP:
   # slipPause, the Toyota car controller asks the car to cancel cruise while slipCancel, selfdrived shows the alerts
   slipPause: bool = auto_field()
   slipCancel: bool = auto_field()
+  # HL-FEAT(weather-caution): the car's own outside temperature in degrees C, the number the dash shows (0x3B0, half-degree
+  # steps, held by the car while stopped; opendbc/sunnypilot/car/toyota/outside_temp.py), filled on the measured car only.
+  # outsideTempC is a temperature only while outsideTempValid; otherwise it is 0.0. Read only: nothing acts on it yet
+  outsideTempC: float = auto_field()
+  outsideTempValid: bool = auto_field()

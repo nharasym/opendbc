@@ -15,6 +15,8 @@ from opendbc.car.toyota.values import CAR, ToyotaFlags
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_PUBLISH_FRAMES, BrakeHoldExitRule
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarState
 from opendbc.sunnypilot.car.toyota.low_set_speed import LowSetSpeed, floor_from_flags  # HL-FEAT(low-set-speed)
+from opendbc.sunnypilot.car.toyota.outside_temp import MESSAGE as OUTSIDE_TEMP_MESSAGE  # HL-FEAT(weather-caution)
+from opendbc.sunnypilot.car.toyota.outside_temp import OutsideTemp, outside_temp_supported
 from opendbc.sunnypilot.car.toyota.road_sign import RoadSign  # HL-FEAT(stop-sign)
 from opendbc.sunnypilot.car.toyota.slip_pause import SlipPause, slip_pause_supported  # HL-FEAT(slip-pause)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
@@ -64,6 +66,9 @@ class CarStateExt:
     # setting may change while driving, so card writes it to the rule's `enabled` (off until card does)
     self.slip_pause: SlipPause | None = SlipPause() if slip_pause_supported(CP) else None
 
+    # HL-FEAT(weather-caution): the car's own outside temperature, on the measured car only; read-only
+    self.outside_temp: OutsideTemp | None = OutsideTemp() if outside_temp_supported(CP) else None
+
     """Initialize traffic signal variables"""
     self._tsgn1 = None
     self._spdval1 = None
@@ -79,6 +84,10 @@ class CarStateExt:
   def get_parser(CP, CP_SP, pt_messages) -> None:
     if CP_SP.flags & ToyotaFlagsSP.ENHANCED_BSM:
       pt_messages.append(("DEBUG", float('nan')))
+    # HL-FEAT(weather-caution): registered here with no alive check, so that this comfort reading can never make the
+    # bus read invalid: a message first met through cp.vl[...] would get the check and a 10 period timeout
+    if outside_temp_supported(CP):
+      pt_messages.append((OUTSIDE_TEMP_MESSAGE, float('nan')))
 
   @staticmethod
   def traffic_signal_description(tsgn):
@@ -217,6 +226,14 @@ class CarStateExt:
     ret_sp.slipLamp, ret_sp.slipVscBit, ret_sp.slipAbsBit = rule.lamp_raw, rule.vsc_bit, rule.abs_bit
     ret_sp.slipPause, ret_sp.slipCancel = rule.pause, rule.cancel
 
+  def update_outside_temp(self, ret_sp: structs.CarStateSP, cp: CANParser) -> None:
+    """HL-FEAT(weather-caution): one update of the reading. vl_all holds the samples of this update only (none on most:
+    0x3B0 comes once a second), which is how a held value is told from a fresh one."""
+    reading = self.outside_temp
+    samples = cp.vl_all[OUTSIDE_TEMP_MESSAGE]
+    reading.update(samples["OUTSIDE_TEMP_RAW"], samples["OUTSIDE_TEMP_HALF"])
+    ret_sp.outsideTempC, ret_sp.outsideTempValid = reading.temp_c, reading.valid
+
   def update_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -233,6 +250,9 @@ class CarStateExt:
 
     if self.slip_pause is not None:  # HL-FEAT(slip-pause)
       self.update_slip_pause(ret, ret_sp, cp)
+
+    if self.outside_temp is not None:  # HL-FEAT(weather-caution)
+      self.update_outside_temp(ret_sp, cp)
 
     if self.CP_SP.flags & ToyotaFlagsSP.SMART_DSU:
       self.acc_type = 1
