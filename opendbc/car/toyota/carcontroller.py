@@ -17,6 +17,7 @@ from opendbc.can import CANPacker
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarController
 from opendbc.sunnypilot.car.toyota.gas_interceptor import GasInterceptorCarController
+from opendbc.sunnypilot.car.toyota.handback import HandbackPermit  # HL-FIX(handback-permit)
 from opendbc.sunnypilot.car.toyota.low_set_speed import DASH_SEND_EVERY, SM_ADDR, SM_BUS  # HL-FEAT(low-set-speed)
 from opendbc.sunnypilot.car.toyota.torque_cap import (TORQUE_CAP_BASE, TORQUE_CAP_ENDED_STATES, OpposingEase,  # HL-FEAT(torque-cap)
                                                       torque_cap_from_safety_param)
@@ -134,6 +135,9 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.brake_hold_grace_frames = 0
     self.brake_pressed_prev = False
     self.cc_enabled_prev = False
+
+    # HL-FIX(handback-permit): latched at car start; without the flag there is no rule and PERMIT_BRAKING is as before
+    self.handback = HandbackPermit() if self.CP_SP.flags & ToyotaFlagsSP.HANDBACK_PERMIT else None
 
     # HL-FEAT(low-set-speed): the comma's number on the dash, latched at car start (see low_set_speed.py, THE DASH NUMBER)
     self.low_set_speed_dash = bool(self.CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED_DASH)
@@ -453,6 +457,11 @@ class CarController(CarControllerBase, GasInterceptorCarController):
           self.permit_braking = True
         elif net_acceleration_request_min > 0.3:
           self.permit_braking = False
+        if self.handback is not None:  # HL-FIX(handback-permit): no brake tap at the hand-back after the accelerator
+          # a frame that carries the cancel request counts as not engaged: the bit is the one above and the rule starts over
+          self.permit_braking = self.handback.update(self.permit_braking, CC.enabled and not pcm_cancel_cmd, CS.out.gasPressed,
+                                                     CC.longActive, stopping, actuators.accel, CS.out.vEgo, accel_due_to_pitch,
+                                                     CS.pcm_acc_status)
 
         pcm_accel_cmd = pcm_accel_cmd if self.CP.carFingerprint in TSS2_CAR else actuators.accel
         pcm_accel_cmd = float(np.clip(pcm_accel_cmd, self.params.ACCEL_MIN, self.params.ACCEL_MAX))
