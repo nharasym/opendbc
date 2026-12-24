@@ -216,6 +216,7 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
     _initialize_toyota_brake_hold(CP, CP_SP, params_dict)
     _initialize_toyota_torque_cap(CP, CP_SP, params_dict)  # HL-FEAT(torque-cap)
     _initialize_toyota_low_set_speed(CP, CP_SP, params_dict)  # HL-FEAT(low-set-speed)
+    _initialize_toyota_handback(CP, CP_SP, params_dict)  # HL-FIX(handback-permit)
 
 
 def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
@@ -241,6 +242,25 @@ def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParam
   if res_hand_back_supported(CP):
     CP_SP.flags |= ToyotaFlagsSP.STANDSTILL_BRAKE_HOLD_RES.value
     CP_SP.safetyParam |= ToyotaSafetyFlagsSP.STANDSTILL_BRAKE_HOLD_RES
+
+
+def _initialize_toyota_handback(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  """HL-FIX(handback-permit): ToyotaGasReleaseNoBrake ("No Brake Tap After Gas"), latched here at car start for the car
+  controller, so the rule is fixed for the whole drive and CarParamsSP.flags records it. Only on the car class it was
+  measured on: openpilot longitudinal on a TSS2 hybrid, no SecOC (there ACC_CONTROL's command is always 0 and the bit is
+  untested), no gas interceptor. The panda has no rule on PERMIT_BRAKING, so nothing goes into safetyParam. A stored
+  value that is missing or not a number reads as off."""
+  try:
+    on = int(params_dict.get("ToyotaGasReleaseNoBrake", 0)) == 1
+  except (TypeError, ValueError, OverflowError):
+    on = False
+  if not on:
+    return
+  if not (CP.openpilotLongitudinalControl and CP.flags & ToyotaFlags.TSS2 and CP.flags & ToyotaFlags.HYBRID):
+    return
+  if CP.flags & ToyotaFlags.SECOC or CP_SP.enableGasInterceptor:
+    return
+  CP_SP.flags |= ToyotaFlagsSP.HANDBACK_PERMIT.value
 
 
 def _low_set_speed_param(params_dict: dict[str, str], key: str, default: int = 0) -> int:

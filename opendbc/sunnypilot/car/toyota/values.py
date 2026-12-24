@@ -27,6 +27,8 @@ class ToyotaFlagsSP(IntFlag):
   # and are not members (low_set_speed.FLOOR_FLAGS_MASK): a member is a single bit
   LOW_SET_SPEED = 2 ** 19              # the comma's own cruise ceiling below the car's lowest set speed
   LOW_SET_SPEED_DASH = 2 ** 18         # the dash shows the comma's number (only together with LOW_SET_SPEED)
+  # HL-FIX(handback-permit): the next high bit down, see handback.py
+  HANDBACK_PERMIT = 2 ** 17            # no brake permission at the hand-back after the accelerator
 
 
 # kiBP, kiV for the PCM accel PID with TSS2_SMOOTH
