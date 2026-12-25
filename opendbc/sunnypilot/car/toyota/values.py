@@ -29,6 +29,9 @@ class ToyotaFlagsSP(IntFlag):
   LOW_SET_SPEED_DASH = 2 ** 18         # the dash shows the comma's number (only together with LOW_SET_SPEED)
   # HL-FIX(handback-permit): the next high bit down, see handback.py
   HANDBACK_PERMIT = 2 ** 17            # no brake permission at the hand-back after the accelerator
+  # HL-FEAT(angle-steer): the next high bits down, see angle_steer.py
+  ANGLE_STEERING = 2 ** 16             # steered by angle (STEERING_LTA) instead of torque (STEERING_LKA)
+  ANGLE_STEERING_TORQUE_FEEL = 2 ** 15 # the torque-like hand rule (only together with ANGLE_STEERING)
 
 
 # kiBP, kiV for the PCM accel PID with TSS2_SMOOTH
@@ -47,3 +50,7 @@ class ToyotaSafetyFlagsSP:
   # HL-FEAT(low-set-speed): the panda lets the comma send the car's own 0x399 frame back with only the dash number lowered
   # (0x40 was the r90 "-" press on 0x361, removed in r93)
   DASH_SPEED = 0x40
+  # HL-FEAT(angle-steer): the panda's rules for the Highlander steered by angle, and the torque-like hand rule in place of
+  # comma's "no force while the driver pushes 150 or more" (only together with ANGLE_STEERING). 0x08 is left for upstream.
+  ANGLE_STEERING = 0x20
+  ANGLE_STEERING_TORQUE_FEEL = 0x10

@@ -14,7 +14,7 @@ from opendbc.car.car_helpers import interfaces
 from opendbc.car.toyota.carcontroller import BRAKE_CLEAR_MIN_FRAMES, BRAKE_HOLD_GRACE_FRAMES, CRUISE_CANCEL_DELAY_FRAMES
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.sunnypilot.car.interfaces import _initialize_toyota_brake_hold, setup_interfaces
-from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES, RES_PCM_FRAMES, res_hand_back_supported
+from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES, RES_PCM_FRAMES, plain_torque_rx_set, res_hand_back_supported
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 ACC_CONTROL_ADDR = 0x343  # CANCEL_REQ = data[3] & 0x01
@@ -109,12 +109,20 @@ class TestBrakeHoldCarStart(unittest.TestCase):
     # the helper openpilot's hold cue reads (on the capnp CarParams there) says what the car start decided
     CI = build_interface(params=self.ON)
     self.assertTrue(res_hand_back_supported(CI.CP))
-    for flag in (ToyotaSafetyFlags.LTA, ToyotaSafetyFlags.ALT_BRAKE):
-      CI.CP.safetyConfigs[0].safetyParam = 73 | flag.value
+    self.assertTrue(plain_torque_rx_set(CI.CP))
+    # HL-FEAT(angle-steer): on the Highlander the LTA bit only ever comes from the ToyotaAngleSteering switch, and that
+    # mode's RX set carries the 0x361 check too (every other LTA car: test_res_path_needs_the_plain_rx_set)
+    CI.CP.safetyConfigs[0].safetyParam = 73 | ToyotaSafetyFlags.LTA.value
+    self.assertTrue(res_hand_back_supported(CI.CP))
+    self.assertFalse(plain_torque_rx_set(CI.CP))
+    for flags in (ToyotaSafetyFlags.ALT_BRAKE.value, ToyotaSafetyFlags.LTA.value | ToyotaSafetyFlags.ALT_BRAKE.value):
+      CI.CP.safetyConfigs[0].safetyParam = 73 | flags
       self.assertFalse(res_hand_back_supported(CI.CP))
+      self.assertFalse(plain_torque_rx_set(CI.CP))
     CI.CP.safetyConfigs[0].safetyParam = 73
     CI.CP.flags |= ToyotaFlags.UNSUPPORTED_DSU.value
     self.assertFalse(res_hand_back_supported(CI.CP))
+    self.assertFalse(plain_torque_rx_set(CI.CP))
 
 
 class TestBrakeHoldCancel(unittest.TestCase):

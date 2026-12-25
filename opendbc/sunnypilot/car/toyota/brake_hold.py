@@ -25,6 +25,7 @@ fresh pandaStates confirms the panda's grant.
 """
 
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
+from opendbc.sunnypilot.car.toyota.angle_steer import angle_steer_car  # HL-FEAT(angle-steer)
 
 PCM_STANDSTILL_HOLD = 7
 
@@ -59,11 +60,20 @@ BRAKE_HOLD_GRANT_PUBLISH_FRAMES = 10
 BRAKE_HOLD_GRANT_WAIT_FRAMES = 20
 
 
-def res_hand_back_supported(CP) -> bool:
-  """The RES path needs the panda's plain torque RX set (0x226 brake, PCM_CRUISE_2) that carries the 0x361 check: no LTA,
-  no alt brake, no DSU-less car. Read by the car start and by openpilot's hold cue (dataclass or capnp CarParams)."""
+def plain_torque_rx_set(CP) -> bool:
+  """The panda's plain torque (LKA) RX set with 0x226 brake and PCM_CRUISE_2: no LTA, no alt brake, no DSU-less car.
+  Read by the car start (dataclass or capnp CarParams). (HL-FEAT(angle-steer): res_hand_back_supported's rule until the
+  Highlander steered by angle got an RX set with the 0x361 check of its own; the dash number still needs this one.)"""
   safety_param = CP.safetyConfigs[0].safetyParam if len(CP.safetyConfigs) else 0
   return not (safety_param & (ToyotaSafetyFlags.LTA | ToyotaSafetyFlags.ALT_BRAKE) or CP.flags & ToyotaFlags.UNSUPPORTED_DSU)
+
+
+def res_hand_back_supported(CP) -> bool:
+  """The RES path needs a panda RX set that carries the 0x361 check: the plain torque set, or, HL-FEAT(angle-steer), the
+  LTA set of the Highlander that the ToyotaAngleSteering switch steers by angle (toyota.h has the 0x361 variant of that
+  one too). Every other LTA car, alt brake and DSU-less cars have none. Read by the car start and by openpilot's hold
+  cue (dataclass or capnp CarParams)."""
+  return plain_torque_rx_set(CP) or angle_steer_car(CP)
 
 
 def toyota_checksum_valid(address: int, dat: bytes) -> bool:

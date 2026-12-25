@@ -14,6 +14,7 @@ from opendbc.car.toyota.values import CAR, NO_STOP_TIMER_CAR, TSS2_CAR, \
                                         CarControllerParams, ToyotaFlags
 from opendbc.can import CANPacker
 
+from opendbc.sunnypilot.car.toyota.angle_steer import AngleSteer, AngleSteerOut, angle_steer_latched, torque_feel_latched  # HL-FEAT(angle-steer)
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarController
 from opendbc.sunnypilot.car.toyota.gas_interceptor import GasInterceptorCarController
@@ -108,6 +109,10 @@ class CarController(CarControllerBase, GasInterceptorCarController):
       self.torque_cap_ease = OpposingEase()
     self.last_torque = 0
     self.last_angle = 0
+    # HL-FEAT(angle-steer): the Highlander steered by angle by the ToyotaAngleSteering switch. Latched at car start; None on
+    # every other car and with the switch off, where nothing below runs
+    self.angle_steer = AngleSteer(self.CP, torque_feel_latched(self.CP_SP)) if angle_steer_latched(self.CP_SP) else None
+    self.angle_steer_out = AngleSteerOut(0., False, 0)
     self.alert_active = False
     # HL-FIX(hud-alert-debounce): debounced steerRequired for the cluster's LDA_ALERT
     self.steer_required_prev = False
@@ -300,14 +305,25 @@ class CarController(CarControllerBase, GasInterceptorCarController):
       # If using LTA control, disable LKA and set steering angle command
       apply_torque = 0
       apply_steer_req = False
+      if self.angle_steer is not None and self.frame % 2 != 0:
+        # HL-FEAT(angle-steer): the rules see the two torques on every control frame, as the panda sees every sample
+        self.angle_steer.observe(CS.out.steeringTorque, CS.out.steeringTorqueEps)
       if self.frame % 2 == 0:
         # EPS uses the torque sensor angle to control with, offset to compensate
         apply_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
 
-        # Angular rate limit based on speed
-        self.last_angle = apply_std_steer_angle_limits(apply_angle, self.last_angle, CS.out.vEgoRaw,
-                                                       CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg,
-                                                       CC.latActive, self.params.ANGLE_LIMITS)
+        if self.angle_steer is not None:
+          # HL-FEAT(angle-steer): this mode's own rules for the angle, the request and the wind-down (angle_steer.py)
+          self.angle_steer_out = self.angle_steer.update(lat_active, apply_angle, CS.torque_sensor_angle_deg,
+                                                         CS.out.steeringRateDeg, CS.out.vEgoRaw, CS.out.steeringTorque,
+                                                         CS.out.steeringTorqueEps, CS.out.steerFaultTemporary,
+                                                         CS.eps_lta_state)
+          self.last_angle = self.angle_steer_out.angle
+        else:
+          # Angular rate limit based on speed
+          self.last_angle = apply_std_steer_angle_limits(apply_angle, self.last_angle, CS.out.vEgoRaw,
+                                                         CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg,
+                                                         CC.latActive, self.params.ANGLE_LIMITS)
 
     self.last_torque = apply_torque
 
@@ -335,6 +351,8 @@ class CarController(CarControllerBase, GasInterceptorCarController):
 
       # TORQUE_WIND_DOWN at 0 ramps down torque at roughly the max down rate of 1500 units/sec
       torque_wind_down = 100 if lta_active and full_torque_condition else 0
+      if self.angle_steer is not None:  # HL-FEAT(angle-steer): the request and the wind-down are this mode's own
+        lta_active, torque_wind_down = self.angle_steer_out.request, self.angle_steer_out.wind_down
       can_sends.append(toyotacan.create_lta_steer_command(self.packer, self.CP.steerControlType, self.last_angle,
                                                           lta_active, self.frame // 2, torque_wind_down))
 
