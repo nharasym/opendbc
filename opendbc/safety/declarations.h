@@ -429,6 +429,8 @@ typedef struct {
   bool toyota_brake_hold;             // HL-FEAT(brake-hold): accelerator hand-back from the PCM standstill hold
   bool toyota_brake_hold_res;         // HL-FEAT(brake-hold): RES hand-back as well
   bool toyota_dash_speed;             // HL-FEAT(low-set-speed): the comma may send the car's 0x399 frame back with a lower number
+  bool toyota_sp_angle_steering;      // HL-FEAT(angle-steer): the Highlander steered by angle, see modes/toyota.h (only with toyota_lta)
+  bool toyota_sp_angle_torque_feel;   // HL-FEAT(angle-steer): the torque-like hand rule in place of comma's (only with the above)
 
   bool volkswagen_longitudinal;
   bool volkswagen_meb_alt_crc;

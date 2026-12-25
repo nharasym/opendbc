@@ -26,7 +26,8 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
-from opendbc.sunnypilot.car.toyota.brake_hold import res_hand_back_supported
+from opendbc.sunnypilot.car.toyota.angle_steer import angle_steer_supported  # HL-FEAT(angle-steer)
+from opendbc.sunnypilot.car.toyota.brake_hold import plain_torque_rx_set, res_hand_back_supported
 from opendbc.sunnypilot.car.toyota.low_set_speed import FLOOR_DEFAULT_MPH, MEASURED_CAR, flags_floor_code  # HL-FEAT(low-set-speed)
 from opendbc.sunnypilot.car.toyota.torque_cap import TORQUE_CAP_SHIFT, torque_cap_code, torque_cap_supported  # HL-FEAT(torque-cap)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
@@ -213,17 +214,56 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
     if int(params_dict.get("ToyotaStockHudLatOff", 0)) == 1:
       CP_SP.flags |= ToyotaFlagsSP.STOCK_HUD_LAT_OFF.value
 
+    # HL-FEAT(angle-steer): first, so every latch below reads the control type and the panda bits of this drive
+    _initialize_toyota_angle_steer(CP, CP_SP, params_dict)
     _initialize_toyota_brake_hold(CP, CP_SP, params_dict)
     _initialize_toyota_torque_cap(CP, CP_SP, params_dict)  # HL-FEAT(torque-cap)
     _initialize_toyota_low_set_speed(CP, CP_SP, params_dict)  # HL-FEAT(low-set-speed)
     _initialize_toyota_handback(CP, CP_SP, params_dict)  # HL-FIX(handback-permit)
 
 
+def _angle_steer_param(params_dict: dict[str, str], key: str) -> bool:
+  """HL-FEAT(angle-steer): a stored value that is missing or not a number reads as off."""
+  try:
+    return int(params_dict.get(key, 0)) == 1
+  except (TypeError, ValueError, OverflowError):
+    return False
+
+
+def _initialize_toyota_angle_steer(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  """HL-FEAT(angle-steer): ToyotaAngleSteering, latched here at car start for the whole drive. Only on the car it was
+  designed for, the Highlander TSS2 that steers by torque today (angle_steer_supported); every other car keeps its control
+  type with the switch on. Latched, the car is an angle car to every layer: openpilot picks its angle controller, the car
+  controller sends STEERING_LTA angles (opendbc/sunnypilot/car/toyota/angle_steer.py) and no LKA torque, and the panda
+  gets its LTA bit plus the bit for this mode's rules. The torque tune is dropped, as on comma's own angle platform:
+  sunnypilot reads a torque tune as "torque control in use". Delay and limit timer are comma's values for LTA.
+  ToyotaAngleSteeringTorqueFeel, the torque-like hand rule in place of comma's, is latched only on top of it.
+  openpilot hands the switch over as off unless the panda runs this build (the old-panda guard, openpilot
+  sunnypilot/selfdrive/car/interfaces.py): an older panda does not know this mode's rules and would refuse its frames."""
+  if not _angle_steer_param(params_dict, "ToyotaAngleSteering") or not angle_steer_supported(CP):
+    return
+  if CP_SP.enableGasInterceptor:  # the panda does not run this mode's rules with the gas interceptor
+    return
+
+  CP.steerControlType = structs.CarParams.SteerControlType.angle
+  CP.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.LTA.value
+  CP.lateralTuning.init('pid')
+  CP.steerActuatorDelay = 0.18
+  CP.steerLimitTimer = 0.8
+
+  CP_SP.flags |= ToyotaFlagsSP.ANGLE_STEERING.value
+  CP_SP.safetyParam |= ToyotaSafetyFlagsSP.ANGLE_STEERING
+  if _angle_steer_param(params_dict, "ToyotaAngleSteeringTorqueFeel"):
+    CP_SP.flags |= ToyotaFlagsSP.ANGLE_STEERING_TORQUE_FEEL.value
+    CP_SP.safetyParam |= ToyotaSafetyFlagsSP.ANGLE_STEERING_TORQUE_FEEL
+
+
 def _initialize_toyota_brake_hold(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
   """HL-FEAT(brake-hold): ToyotaStandstillBrakeHold, latched here at car start for the car controller, carstate,
   selfdrived and (through safetyParam) the panda, so every layer agrees for the whole drive. Only where it was measured
   and designed: openpilot longitudinal on a TSS2 hybrid, no SecOC, no gas interceptor, DisengageOnAccelerator off.
-  The RES path also needs the panda's plain torque RX set (0x226 brake, PCM_CRUISE_2): no LTA, alt brake or DSU-less car."""
+  The RES path also needs a panda RX set with the 0x361 check (res_hand_back_supported): the plain torque set, or,
+  HL-FEAT(angle-steer), the set of the Highlander steered by angle; no other LTA car, no alt brake, no DSU-less car."""
   if int(params_dict.get("ToyotaStandstillBrakeHold", 0)) != 1:
     return
   if int(params_dict.get("DisengageOnAccelerator", 0)) == 1:
@@ -278,7 +318,8 @@ def _initialize_toyota_low_set_speed(CP: structs.CarParams, CP_SP: structs.CarPa
   under the PCM's own cruise, no SecOC, no gas interceptor. Every other car stays as it is with the switch on.
   ToyotaLowSetSpeedDash, the comma's number on the dash, is latched only on top of that, for the car controller and
   (through safetyParam) the panda, and only with the panda's plain torque RX set, the one that carries the 0x399 check
-  (res_hand_back_supported: no LTA, no alt brake, no DSU-less car)."""
+  (plain_torque_rx_set: no LTA, so, HL-FEAT(angle-steer), not with ToyotaAngleSteering either, no alt brake, no DSU-less
+  car)."""
   if _low_set_speed_param(params_dict, "ToyotaLowSetSpeed") != 1:
     return
   if CP.carFingerprint != MEASURED_CAR:
@@ -291,7 +332,7 @@ def _initialize_toyota_low_set_speed(CP: structs.CarParams, CP_SP: structs.CarPa
   floor = _low_set_speed_param(params_dict, "ToyotaLowSetSpeedFloor", FLOOR_DEFAULT_MPH)
   CP_SP.flags |= ToyotaFlagsSP.LOW_SET_SPEED.value | flags_floor_code(floor)
 
-  if _low_set_speed_param(params_dict, "ToyotaLowSetSpeedDash") == 1 and res_hand_back_supported(CP):
+  if _low_set_speed_param(params_dict, "ToyotaLowSetSpeedDash") == 1 and plain_torque_rx_set(CP):
     CP_SP.flags |= ToyotaFlagsSP.LOW_SET_SPEED_DASH.value
     CP_SP.safetyParam |= ToyotaSafetyFlagsSP.DASH_SPEED
 

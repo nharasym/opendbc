@@ -1,0 +1,511 @@
+"""
+HL-FEAT(angle-steer): the torque-steered Highlander steered by angle instead (ToyotaAngleSteering, default off).
+
+With the switch latched at car start (opendbc/sunnypilot/car/interfaces.py) the comma sends the EPS a wheel angle on
+STEERING_LTA (0x191), the message the car's own camera centers the lane with, and no torque on STEERING_LKA (0x2E4).
+The EPS then runs its own position loop toward that angle. This module is every rule about what that angle may be and
+whether the request bit is set. It has no CAN in it: the car controller shows it the driver torque and the EPS torque on
+every control frame (observe, 100 Hz), feeds it carState values on every STEERING_LTA frame (update, 50 Hz) and sends what
+update returns.
+
+The panda (opendbc/safety/modes/toyota.h) enforces the outer bounds named below. The rules here stay inside them with a
+margin and judge the driver torque and the EPS torque the way the panda does (see firm_hand), so that the panda has no
+reason to refuse a frame: a refused frame is one the EPS never gets. tests/test_toyota_angle_steer_lockstep.py runs the
+car controller against the panda's code, also with the panda a sample ahead. What is left is named there and under
+"what the panda may still refuse" below.
+
+The request is off, and the angle sent is the measured wheel angle, whenever
+  - openpilot is not steering, or the driver pushes 500 or more (and for 0.3 s after),
+  - openpilot has only just started steering (two frames: see ENGAGE_IDLE_FRAMES),
+  - the wheel is outside what the EPS accepts (beyond 94.9 deg, until it is back inside 90),
+  - the wheel turns fast (75 deg/s or more on consecutive frames), for 0.5 s: the EPS faults when it is asked to steer
+    while the wheel turns faster than 100 deg/s, and openpilot's own commands never move faster than 50,
+  - the angle cannot meet the tracking bound and the vehicle-model limits together, for 0.5 s,
+  - the EPS reports standby although the request has been set for a while (the watchdog), for 0.5 s,
+  - the fallback hand rule has let go (below).
+
+While the request is on, the target is openpilot's angle plus the spring shift, kept inside the tracking window around
+the measured wheel angle and moved under the vehicle-model limits (lateral acceleration, jerk, 50 deg/s), and never
+beyond 93 deg, a little inside what the EPS accepts so that a wheel that reaches the target is still inside.
+
+The spring (both hand rules): driver torque beyond a deadzone shifts the target the way the hand pushes, in proportion,
+scaled with speed so a given hand force means about the same sideways pull at any speed. The EPS follows the target, so
+to the hand the wheel is a spring toward openpilot's line, as it is with torque steering today.
+
+The tracking window: the target is kept within TRACK_ERROR_MAX of the wheel, and within TRACK_ERROR_FIRM under a firm
+hand (tapered in between). A target far from the wheel is what makes an EPS in angle mode pull hard against the driver,
+snap back on release, and fault. How hard the EPS pulls toward a target inside the window is the EPS's own doing; what
+bounds that is the measured-torque ceiling.
+
+The hand rules, under a firm hand (DRIVER_FIRM):
+  - torque-like (ToyotaAngleSteeringTorqueFeel on): nothing else changes. The EPS keeps its force and keeps carrying
+    the curve under the hand, as torque steering does. The panda allows force there only inside its firm tracking bound.
+  - comma's rule (off): the EPS force is wound down (TORQUE_WIND_DOWN 0) for as long as the hand is firm.
+  - fallback, latched for the rest of the drive by an EPS fault that follows a hand on the wheel (and not a fast wheel),
+    under either rule: wind down, then drop the request, and bring it back after the hand has been off for a second. If
+    this EPS cannot stand a hand on the wheel in angle mode, this is the rule that still works.
+
+Staying in step with the panda. After a frame it refuses, and while it does not allow steering, the panda takes the
+wheel's angle as the last angle sent (opendbc/safety/lateral.h). This module goes on from the angle it last tried to
+send, so at speed, where an angle may move only a little per frame, one refused frame with the target away from the
+wheel means every next frame is refused too. Two things keep that from lasting:
+  - ENGAGE_IDLE_FRAMES: openpilot starts steering a moment after the panda allows it. The first frames after that go
+    out with the request off and the wheel's angle, which the panda then accepts as the last angle sent.
+  - the watchdog: the EPS reports LTA active while it steers by our request and standby when it gets none. Standby
+    under a full-force request for WATCHDOG_FRAMES (WATCHDOG_START_FRAMES at the start of a request) means the
+    frames are not arriving: request off (the wheel's angle, which the panda accepts) for 0.5 s, then a new start from
+    the wheel. If three such starts in a row, within one stretch of openpilot steering, never bring this EPS to active,
+    it reports something else in angle mode than expected: the watchdog stands down for the drive rather than cut the
+    steering off again and again.
+  - a hand rule that winds the force down sends the wheel's own angle as the target (reached at the allowed rate): with
+    no force it changes nothing for the EPS, the force comes back from where the wheel is, and an angle at the wheel is
+    one the panda accepts whatever it holds as the last angle, so the two fall back into step by themselves.
+
+What the panda may still refuse, one frame each time, without putting the two out of step:
+  - a torque that swings beyond its limit on both sides within two sensor samples when the panda has BOTH before we
+    have either (the car side 40 ms or more behind the panda),
+  - an EPS torque that touches the ceiling, stays within EPS_SWING_DROP of it for three or four samples (three when the
+    car's sensor frame falls between two of our STEERING_LTA frames) and then jumps beyond the ceiling on the other side
+    in one sample, with the panda a sample ahead (eps_over's short hold has run out and nothing has shown the swing
+    yet; a longer hold would cost torque in every curve at the ceiling).
+This car's logs (24.7 h of steering) hold seven EPS-torque swings beyond the ceiling, six with the two extremes on
+neighbouring samples and one with one sample between, and no such driver-torque swing.
+
+Units: driver torque is carState.steeringTorque (STEER_TORQUE_DRIVER, 100 = steeringPressed), EPS torque is
+carState.steeringTorqueEps (scaled, the unit of comma's 1500 ceiling), angles are in the EPS's frame (torque sensor
+angle, carState.steeringAngleDeg + steeringAngleOffsetDeg), positive to the left like driver torque.
+"""
+import math
+from collections import deque
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import numpy as np
+
+from opendbc.car import DT_CTRL, structs
+from opendbc.car.carlog import carlog
+from opendbc.car.common.filter_simple import FirstOrderFilter
+from opendbc.car.lateral import AngleSteeringLimitsVM, get_max_angle_delta_vm, get_max_angle_vm
+from opendbc.car.toyota.values import CAR, ToyotaFlags, ToyotaSafetyFlags
+from opendbc.car.vehicle_model import VehicleModel
+from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
+
+LTA_STEP = 2                 # STEERING_LTA goes out every second control frame
+DT_LTA = DT_CTRL * LTA_STEP  # 20 ms
+
+STEER_ANGLE_MAX = 94.9461    # deg, the EPS ignores commands above this and the PCS faults (toyota/values.py)
+# the most a set request asks for: inside the wheel window below with room for the wheel to reach it and overshoot
+TARGET_ANGLE_MAX = 93.0      # deg
+# 50 deg/s: well under the fast-wheel release below, so a wheel that follows openpilot's own command never trips it, and half
+# the EPS's 100 deg/s fault threshold
+MAX_ANGLE_RATE = 1.0         # deg per STEERING_LTA frame
+# the lateral acceleration limit is judged at the speed of this frame, and the panda judges it at the lowest of its recent
+# speed samples less 1 m/s. A frame is given up as "cannot comply" only beyond the limit at this speed less this much, so
+# that one speed sample a little higher than the last does not cost the steering
+SPEED_TOLERANCE = 0.75       # m/s
+
+# the measured EPS torque ceiling: comma's value for angle cars and the panda's TOYOTA_LTA_MAX_MEAS_TORQUE. Its own name
+# here because the torque path's STEER_MAX is the same number for a different thing
+LTA_MAX_MEAS_TORQUE = 1500
+
+# the wheel must be inside what the EPS accepts
+WINDOW_OUT = 94.9            # deg, request off beyond this
+WINDOW_IN = 90.0             # deg, and back on inside this
+
+# fast wheel and cannot-comply release. Replayed on this car's logs (~/sunnypilot-angle/fit/fast_wheel_replay.md): the
+# request would have been off at least 0.2 s before each of the 28 logged fast-wheel EPS faults, with no release of a
+# free wheel above 25 mph. carState.steeringRateDeg comes in steps of 8.33 deg/s and 75 is one of them: keep the ">=".
+# (The replay's own pick was 90 deg/s for 3 frames, quieter with a hand on the wheel at 25-45 mph. 75 stays for the first
+# drives: whether this EPS faults at a lower wheel rate in angle mode than in torque mode is not known.)
+FAST_WHEEL_RATE = 75.0       # deg/s
+FAST_WHEEL_FRAMES = 2        # consecutive STEERING_LTA frames (40 ms)
+RELEASE_FRAMES = int(0.5 / DT_LTA)
+
+# staying in step with the panda (module text)
+ENGAGE_IDLE_FRAMES = 2       # frames with the request off after openpilot starts steering
+EPS_LTA_ACTIVE = 5           # EPS_STATUS.LTA_STATE: steering by the STEERING_LTA request
+EPS_LTA_STANDBY = 1          # no request
+WATCHDOG_FRAMES = 10         # full-force request and the EPS in standby this long (200 ms): the frames are not arriving
+WATCHDOG_START_FRAMES = 25   # the same at the start of a request, before the EPS has been active in it (500 ms)
+WATCHDOG_TRIES = 3           # watchdog releases in a row without ever seeing this EPS active: it stands down for the drive
+
+# tracking window: where the target is kept, and how far outside it a frame may still go out. The target heads into the
+# window at the allowed rate. The panda refuses beyond 8 deg, and beyond 4 deg while it counts the driver as firm; the
+# hard bounds here are inside both
+TRACK_ERROR_MAX = 6.0        # deg
+TRACK_ERROR_FIRM = 3.0       # deg under a firm hand
+TRACK_HARD_MAX = 7.0         # deg
+TRACK_HARD_FIRM = 3.5        # deg while the panda may count the driver as firm
+# the window is tapered by the largest driver torque of the last second, so it narrows at once and widens again only
+# after the hand has been lighter for that long: a hand that hovers between pressed and firm neither moves the target
+# back and forth nor finds it outside the firm bound each time it touches firm
+TAPER_FRAMES = int(1.0 / DT_LTA)
+
+# the panda judges the driver torque and the EPS torque on its last 6 samples of STEER_TORQUE_SENSOR (50 Hz): "over the
+# limit" is both its smallest and its largest sample beyond +-limit (toyota.h toyota_torque_over_limit). That is true for
+# a torque that stays beyond the limit on one side, and ALSO for one sample beyond it on each side (a torque that swings
+# through zero: a hand that jolts, a pothole), however small the samples in between. The car sends its samples on its
+# own clock and the panda sees each before we do, so its window can hold a sample we have not seen and keep one we have
+# dropped. The rules here therefore act on the FIRST sample beyond a limit and keep acting for longer than the panda's
+# window can last. And they look at the two torques on EVERY control frame, not only on the frames a STEERING_LTA goes
+# out: a sample that lasts one sensor frame can fall between two of those, and the panda has it all the same.
+PANDA_SAMPLES = 6
+HOLD_FRAMES = PANDA_SAMPLES + 2        # a driver sample beyond a limit counts for this many STEERING_LTA frames (160 ms)
+SWING_FRAMES = int(0.3 / DT_LTA)       # and a swing for this long, which outlasts the panda's window with samples missing
+EPS_HOLD_FRAMES = 3                    # an EPS sample at the ceiling counts for this many frames (see eps_over)
+EPS_SWING_DROP = 300                   # or for HOLD_FRAMES once the torque has been this far under the ceiling since
+OBSERVATIONS = LTA_STEP                # observe() calls per STEERING_LTA frame: the windows below are kept in observations
+
+# driver torque
+DRIVER_DEADZONE = 80         # below this the spring does nothing (fitted, see the spring)
+DRIVER_PRESSED = 100         # toyota STEER_THRESHOLD: a hand is on the wheel
+DRIVER_FIRM = 150            # comma's MAX_LTA_DRIVER_TORQUE_ALLOWANCE and the panda's TOYOTA_LTA_MAX_DRIVER_TORQUE
+DRIVER_MAX = 500             # the car controller's MAX_USER_TORQUE and the panda's TOYOTA_SP_LTA_MAX_USER_TORQUE: no request
+
+# the spring. Deadzone and lateral acceleration per unit of driver torque are fitted on this car's own torque-steering
+# logs (24.7 h, steady hand pushes; ~/sunnypilot-angle/fit/spring_fit.md): with torque steering a hand moves the car off
+# openpilot's line by about 0.0025 m/s2 per unit beyond 80, the same at every speed (0.0020-0.0031 over the builds), so the
+# same hand force moves it about as far here. The angle per unit is capped so the loop through the driver's hand stays
+# well damped at low speed, where a lateral acceleration is a large angle (tests/test_toyota_angle_steer_loop.py): below
+# about 30 mph the spring is firmer than torque steering is today
+SPRING_LAT_ACCEL_PER_UNIT = 0.0025  # m/s2 per unit beyond the deadzone
+SPRING_MAX_LAT_ACCEL = 1.0          # m/s2
+SPRING_MAX_DEG_PER_UNIT = 0.04      # deg per unit
+SPRING_RATE = 15.0                  # deg/s, how fast the shift may change
+SPRING_FILTER_RC = 0.1              # s, on the driver torque
+
+# fallback rule
+HAND_RECENT_FRAMES = int(1.0 / DT_LTA)    # a fault this soon after a pressed hand latches the fallback
+LETGO_EPS_TORQUE = 100                    # request off once the wound-down EPS torque is under this
+LETGO_WIND_FRAMES = int(1.0 / DT_LTA)     # or after this long
+LETGO_RETURN_TORQUE = 80                  # and back on after the hand has been under this
+LETGO_RETURN_FRAMES = int(1.0 / DT_LTA)   # for this long
+
+
+def angle_steer_supported(CP) -> bool:
+  """The one car the switch acts on: the Highlander TSS2 that steers by torque today, with the camera and DSU layout the
+  messages were measured on (not a DSU-less car), no SecOC, no alt brake. Reads only CarParams fields, so it serves the
+  car start (dataclass) and openpilot's capnp CarParams alike. Read BEFORE the latch changes steerControlType."""
+  if CP.carFingerprint != CAR.TOYOTA_HIGHLANDER_TSS2 or CP.steerControlType != structs.CarParams.SteerControlType.torque:
+    return False
+  if not CP.flags & ToyotaFlags.TSS2 or CP.flags & (ToyotaFlags.SECOC | ToyotaFlags.UNSUPPORTED_DSU):
+    return False
+  safety_param = CP.safetyConfigs[0].safetyParam if len(CP.safetyConfigs) else 0
+  return not safety_param & (ToyotaSafetyFlags.LTA | ToyotaSafetyFlags.ALT_BRAKE)
+
+
+def angle_steer_car(CP) -> bool:
+  """True for the CarParams of a drive the switch latched to angle steering, read from CarParams alone (dataclass or
+  capnp) for the callers that have no CarParamsSP. The Highlander TSS2 has no ANGLE_CONTROL platform flag, so on it the
+  panda's LTA bit can only come from the switch."""
+  if CP.carFingerprint != CAR.TOYOTA_HIGHLANDER_TSS2 or CP.flags & (ToyotaFlags.ANGLE_CONTROL | ToyotaFlags.SECOC | ToyotaFlags.UNSUPPORTED_DSU):
+    return False
+  safety_param = CP.safetyConfigs[0].safetyParam if len(CP.safetyConfigs) else 0
+  return bool(safety_param & ToyotaSafetyFlags.LTA) and not safety_param & ToyotaSafetyFlags.ALT_BRAKE
+
+
+def angle_steer_latched(CP_SP) -> bool:
+  """True when this drive was latched to angle steering by the switch (dataclass or capnp CarParamsSP). CarParamsSP.flags
+  is shared by every brand: only ask this about a Toyota."""
+  return bool(CP_SP.flags & ToyotaFlagsSP.ANGLE_STEERING)
+
+
+def torque_feel_latched(CP_SP) -> bool:
+  """True when this drive runs the torque-like hand rule (only ever together with angle_steer_latched)."""
+  return angle_steer_latched(CP_SP) and bool(CP_SP.flags & ToyotaFlagsSP.ANGLE_STEERING_TORQUE_FEEL)
+
+
+@dataclass
+class _Limits:
+  """What get_max_angle_vm and get_max_angle_delta_vm read: the vehicle-model limits at the STEERING_LTA rate."""
+  ANGLE_LIMITS: AngleSteeringLimitsVM
+  STEER_STEP: int = LTA_STEP
+
+
+ANGLE_LIMITS_VM = AngleSteeringLimitsVM(STEER_ANGLE_MAX, MAX_ANGLE_RATE=MAX_ANGLE_RATE)
+
+
+def swings_over(samples, limit: float) -> bool:
+  """One sample beyond +limit and one beyond -limit among these samples."""
+  return len(samples) > 0 and min(samples) < -limit and max(samples) > limit
+
+
+def recent_over(samples, limit: float, frames: int) -> bool:
+  """One of the observations of the last `frames` STEERING_LTA frames is beyond +-limit."""
+  return any(abs(x) > limit for x in list(samples)[-frames * OBSERVATIONS:])
+
+
+def firm_hand(driver_samples) -> bool:
+  """Whether the panda may count the driver as firm now (its narrower tracking bound, and under comma's rule its
+  wind-down): a sample at DRIVER_FIRM or more in our last HOLD_FRAMES, or a swing beyond it in our last SWING_FRAMES."""
+  return recent_over(driver_samples, DRIVER_FIRM - 0.5, HOLD_FRAMES) or swings_over(driver_samples, DRIVER_FIRM - 0.5)
+
+
+def hard_hand(driver_samples) -> bool:
+  """A driver sample at DRIVER_MAX or more in our last SWING_FRAMES: no request (the EPS faults for good when it is asked
+  to steer against that for a second, and it is where the panda itself ends the request in this mode)."""
+  return recent_over(driver_samples, DRIVER_MAX - 0.5, SWING_FRAMES)
+
+
+def eps_over(eps_samples) -> bool:
+  """Whether the EPS torque must be wound down:
+    - a sample at the ceiling in our last EPS_HOLD_FRAMES. A torque that stays at the ceiling is seen by its newest sample
+      five samples before the panda can count it, so this hold is short on purpose: every frame of wind-down is torque
+      lost in the curve that needed it,
+    - a sample at the ceiling in our last HOLD_FRAMES when the torque has since been EPS_SWING_DROP or more under the
+      ceiling on that side. The EPS winds its torque down far slower than that, so this is a torque that swings (a
+      pothole), and the sample beyond the ceiling on the other side may be next: the panda has it a sample before we do,
+      and its window still holds the first,
+    - a swing beyond the ceiling on both sides in our last SWING_FRAMES."""
+  limit = LTA_MAX_MEAS_TORQUE - 0.5
+  if recent_over(eps_samples, limit, EPS_HOLD_FRAMES) or swings_over(eps_samples, limit):
+    return True
+  held = list(eps_samples)[-HOLD_FRAMES * OBSERVATIONS:]
+  touches = [i for i, x in enumerate(held) if abs(x) > limit]
+  if not touches:
+    return False
+  side = math.copysign(1., held[touches[-1]])
+  return any(x * side < LTA_MAX_MEAS_TORQUE - EPS_SWING_DROP for x in held[touches[-1] + 1:])
+
+
+def track_error_max(driver_torque: float) -> float:
+  """Half-width of the tracking window, deg: TRACK_ERROR_MAX up to a pressed hand, TRACK_ERROR_FIRM from a firm one."""
+  return float(np.interp(abs(driver_torque), [DRIVER_PRESSED, DRIVER_FIRM], [TRACK_ERROR_MAX, TRACK_ERROR_FIRM]))
+
+
+def spring_shift_target(driver_torque: float, v_ego: float, VM: VehicleModel) -> float:
+  """Where the spring wants the shift, deg, for this (filtered) driver torque and speed. Zero inside the deadzone, then
+  proportional: a lateral acceleration per unit, turned into a wheel angle at this speed, with the angle per unit capped."""
+  excess = abs(driver_torque) - DRIVER_DEADZONE
+  if excess <= 0.:
+    return 0.
+  lat_accel = min(excess * SPRING_LAT_ACCEL_PER_UNIT, SPRING_MAX_LAT_ACCEL)
+  v = max(v_ego, 1.)
+  angle = math.degrees(VM.get_steer_from_curvature(lat_accel / v ** 2, v, 0.))
+  return math.copysign(min(angle, excess * SPRING_MAX_DEG_PER_UNIT), driver_torque)
+
+
+class AngleSteerOut(NamedTuple):
+  angle: float     # STEER_ANGLE_CMD, deg, EPS frame
+  request: bool    # STEER_REQUEST and STEER_REQUEST_2
+  wind_down: int   # TORQUE_WIND_DOWN, 0 or 100
+
+
+class AngleSteer:
+  """One instance per drive, in the car controller. update() once per STEERING_LTA frame."""
+
+  def __init__(self, CP, torque_feel: bool):
+    self.VM = VehicleModel(CP)
+    self.limits = _Limits(ANGLE_LIMITS_VM)
+    self.torque_feel = torque_feel
+
+    self.last_angle = 0.
+    self.request = False
+    self.lat_frames = 0        # frames since openpilot started steering
+    self.outside = False       # wheel beyond what the EPS accepts
+    self.fast_frames = 0
+    self.fast_recent_frames = 0  # frames left in which an EPS fault counts as a fast wheel's
+    self.release_frames = 0    # fast wheel, cannot comply, watchdog: frames left with the request off
+    self.driver_samples: deque[float] = deque(maxlen=SWING_FRAMES * OBSERVATIONS)  # see observe
+    self.eps_samples: deque[float] = deque(maxlen=SWING_FRAMES * OBSERVATIONS)
+    self.observed = 0          # observe() calls since the last update()
+    self.numbers_ok = True     # every value seen since the last update() was a number
+    self.driver_recent: deque[float] = deque(maxlen=TAPER_FRAMES)  # |driver torque| per frame, for the window's taper
+    self.driver_filter = FirstOrderFilter(0., SPRING_FILTER_RC, DT_LTA)
+    self.shift = 0.
+    # the watchdog
+    self.standby_frames = 0    # full-force frames in a row with the EPS in standby
+    self.seen_active = False   # this EPS reported LTA active under a request in this drive
+    self.was_active = False    # in this run of the request
+    self.full_force = False    # the last frame asked for full force (TORQUE_WIND_DOWN 100)
+    self.fruitless = 0         # watchdog releases in a row, in this stretch of openpilot steering, with the EPS never active
+    self.watchdog_off = False  # the watchdog has stood down for the drive
+    # the fallback
+    self.fallback = False      # the let-go rule, latched for the drive
+    self.fault_prev = False
+    self.hand_frames = 0       # frames left in which a fault counts as "with a hand on the wheel"
+    self.steered_frames = 0    # and as "while steering": the EPS also reports fault states while it starts up
+    self.letgo = False         # fallback: request dropped for the hand
+    self.letgo_wind_frames = 0
+    self.letgo_calm_frames = 0
+
+  def _update_fallback(self, pressed: bool, steer_fault: bool) -> None:
+    """Latches the fallback on an EPS fault that begins within a second of both a set request and a pressed hand, unless
+    the wheel was fast just before: that fault is the fast wheel's, whatever the hand rule."""
+    self.hand_frames = HAND_RECENT_FRAMES if pressed else max(self.hand_frames - 1, 0)
+    self.steered_frames = HAND_RECENT_FRAMES if self.request else max(self.steered_frames - 1, 0)
+    if (steer_fault and not self.fault_prev and self.hand_frames > 0 and self.steered_frames > 0 and
+        self.fast_recent_frames == 0 and not self.fallback):
+      self.fallback = True
+      carlog.error("angle steer: EPS fault with a hand on the wheel, the let-go hand rule for the rest of the drive")
+    self.fault_prev = steer_fault
+
+  def _update_letgo(self, driver: float, eps_torque: float) -> bool:
+    """Fallback rule. Returns whether the EPS force is wound down this frame; self.letgo is the dropped request."""
+    if self.letgo:
+      self.letgo_calm_frames = self.letgo_calm_frames + 1 if driver < LETGO_RETURN_TORQUE else 0
+      if self.letgo_calm_frames < LETGO_RETURN_FRAMES:
+        return True
+      self.letgo = False
+      self.letgo_wind_frames = 0
+    if driver >= DRIVER_FIRM:
+      self.letgo_wind_frames += 1
+      if abs(eps_torque) < LETGO_EPS_TORQUE or self.letgo_wind_frames >= LETGO_WIND_FRAMES:
+        self.letgo = True
+        self.letgo_calm_frames = 0
+      return True
+    self.letgo_wind_frames = 0
+    return False
+
+  def _update_watchdog(self, eps_state: int | None) -> None:
+    """Called with the EPS state that answers the frames sent so far (self.request and self.full_force are the last
+    frame's). Standby is counted over full-force frames in a row: what this EPS reports while its force is wound down, and
+    for a moment after, is not known, so a wound-down frame clears the count (a hand rule that winds down resyncs by
+    itself, see the module text, and a torque that saws at the ceiling never collects a count across its wind-downs).
+    How long standby is waited for: WATCHDOG_START_FRAMES until the EPS has been active in this run of the request (a
+    fixed time, whatever earlier starts took: starts may differ), WATCHDOG_FRAMES after."""
+    if not self.request or eps_state is None or self.watchdog_off:
+      self.standby_frames = 0
+      self.was_active = False
+      return
+    if not self.full_force:
+      self.standby_frames = 0
+      return
+    if eps_state == EPS_LTA_ACTIVE:
+      self.seen_active = self.was_active = True
+      self.standby_frames = 0
+      self.fruitless = 0
+    elif eps_state == EPS_LTA_STANDBY:
+      self.standby_frames += 1
+    else:
+      self.standby_frames = 0  # a fault state: the fault's own business
+    if self.standby_frames >= (WATCHDOG_FRAMES if self.was_active else WATCHDOG_START_FRAMES):
+      self.release_frames = RELEASE_FRAMES
+      self.standby_frames = 0
+      if not self.seen_active:
+        self.fruitless += 1
+        if self.fruitless >= WATCHDOG_TRIES:
+          self.watchdog_off = True
+          carlog.error("angle steer: this EPS never reports LTA active under a request, the watchdog stands down for the drive")
+          return
+      carlog.error("angle steer: the EPS is in standby under a set request, a new start from the wheel's angle")
+
+  def observe(self, driver_torque: float, eps_torque: float) -> None:
+    """The driver torque and the EPS torque of this control frame, for the windows the panda's rules are mirrored on. The
+    car controller calls it on every control frame that is not a STEERING_LTA frame; update() calls it for its own frame.
+    So the windows hold OBSERVATIONS samples per STEERING_LTA frame, every sensor sample among them."""
+    if not (math.isfinite(driver_torque) and math.isfinite(eps_torque)):
+      self.numbers_ok = False
+      driver_torque = driver_torque if math.isfinite(driver_torque) else 0.
+      eps_torque = eps_torque if math.isfinite(eps_torque) else 0.
+    self.driver_samples.append(driver_torque)
+    self.eps_samples.append(eps_torque)
+    self.observed += 1
+
+  def update(self, lat_active: bool, desired_angle: float, measured_angle: float, steer_rate: float, v_ego_raw: float,
+             driver_torque: float, eps_torque: float, steer_fault: bool, eps_state: int | None = None) -> AngleSteerOut:
+    """lat_active: openpilot steers and the driver pushes less than 500. desired_angle: openpilot's angle in the EPS
+    frame. steer_fault: carState.steerFaultTemporary. eps_state: EPS_STATUS.LTA_STATE (None: no watchdog)."""
+    # this frame's two torques, and once more for each control frame the car controller did not show us (a caller that
+    # only ever calls update, like a test, still gets windows of the right length)
+    for _ in range(max(OBSERVATIONS - self.observed, 1)):
+      self.observe(driver_torque, eps_torque)
+    self.observed = 0
+    # a value that is not a number: no request for a while, and nothing of it is kept
+    numbers_ok = self.numbers_ok and all(math.isfinite(x) for x in (desired_angle, measured_angle, steer_rate, v_ego_raw, driver_torque, eps_torque))
+    self.numbers_ok = True
+    if not numbers_ok:
+      measured_angle = measured_angle if math.isfinite(measured_angle) else self.last_angle
+      desired_angle = measured_angle
+      steer_rate = steer_rate if math.isfinite(steer_rate) else 0.
+      v_ego_raw = v_ego_raw if math.isfinite(v_ego_raw) else 0.
+      driver_torque = driver_torque if math.isfinite(driver_torque) else 0.
+      eps_torque = eps_torque if math.isfinite(eps_torque) else 0.
+
+    driver = abs(driver_torque)
+
+    self.release_frames = max(self.release_frames - 1, 0)
+    self._update_watchdog(eps_state)
+    if not numbers_ok:
+      self.release_frames = RELEASE_FRAMES
+
+    # the wheel inside what the EPS accepts
+    if abs(measured_angle) > WINDOW_OUT:
+      self.outside = True
+    elif abs(measured_angle) < WINDOW_IN:
+      self.outside = False
+
+    # fast wheel: the request stays off until RELEASE_FRAMES after the last fast frame
+    self.fast_recent_frames = max(self.fast_recent_frames - 1, 0)
+    self.fast_frames = self.fast_frames + 1 if abs(steer_rate) >= FAST_WHEEL_RATE else 0
+    if self.fast_frames >= FAST_WHEEL_FRAMES:
+      self.release_frames = RELEASE_FRAMES
+      self.fast_recent_frames = RELEASE_FRAMES
+
+    self._update_fallback(driver >= DRIVER_PRESSED, steer_fault)
+
+    # the hand rule under a firm hand
+    firm = firm_hand(self.driver_samples)
+    if self.fallback:
+      wound_down = self._update_letgo(driver, eps_torque)
+    else:
+      self.letgo = False
+      wound_down = False
+    if firm and not self.torque_feel:
+      wound_down = True  # comma's rule, which the panda holds to as well without the torque-like bit
+
+    # openpilot steering for more than the first frames after it started
+    self.lat_frames = min(self.lat_frames + 1, ENGAGE_IDLE_FRAMES + 1) if lat_active else 0
+    if not lat_active:
+      # the watchdog's tries are counted within one stretch of openpilot steering: when the panda does not allow what
+      # openpilot asks, openpilot's own guards end the stretch after a second or two, and those starts must not add up
+      # over a drive to a watchdog that has stood down
+      self.fruitless = 0
+    request = (lat_active and self.lat_frames > ENGAGE_IDLE_FRAMES and not self.outside and self.release_frames == 0 and
+               not self.letgo and not hard_hand(self.driver_samples))
+
+    # the vehicle-model limits at this speed: the most the angle may be (lateral acceleration) and may move in a frame
+    # (lateral jerk, and never faster than MAX_ANGLE_RATE). The panda's are the same with a little more room
+    v = max(v_ego_raw, 1.)
+    max_angle = min(get_max_angle_vm(v, self.VM, self.limits), TARGET_ANGLE_MAX)
+    max_angle_hard = min(get_max_angle_vm(max(v - SPEED_TOLERANCE, 1.), self.VM, self.limits), STEER_ANGLE_MAX)
+    max_delta = min(get_max_angle_delta_vm(v, self.VM, self.limits), MAX_ANGLE_RATE)
+    self.driver_recent.append(driver)
+    window = track_error_max(max(self.driver_recent))
+    hard = TRACK_HARD_FIRM if firm else TRACK_HARD_MAX
+    if firm:
+      # for as long as the hard bound is the firm one the window is too: a window that widened again before the hold of
+      # firm_hand ran out would walk the target out past the hard bound, and the request would go off for nothing
+      window = TRACK_ERROR_FIRM
+
+    # the spring
+    self.driver_filter.update(driver_torque)
+    shift_target = spring_shift_target(self.driver_filter.x, v_ego_raw, self.VM) if request else 0.
+    step = SPRING_RATE * DT_LTA
+    self.shift = float(np.clip(shift_target, self.shift - step, self.shift + step)) if request else 0.
+
+    angle = 0.
+    if request:
+      # the target inside the tracking window and the lateral acceleration limit, reached at the allowed rate from the last
+      # angle sent. (comma's own limiter applies the acceleration limit after the rate limit, so a limit that drops with
+      # a rising speed moves the angle in one step, which the panda's rate limit then refuses.)
+      target = float(np.clip(desired_angle + self.shift, measured_angle - window, measured_angle + window))
+      if wound_down:
+        target = measured_angle  # a hand rule has wound the force down: the wheel's own angle (module text)
+      target = float(np.clip(target, -max_angle, max_angle))
+      angle = float(np.clip(target, self.last_angle - max_delta, self.last_angle + max_delta))
+      # cannot comply: at that rate the angle is still beyond the hard tracking bound (the wheel moved away faster than
+      # the target may) or beyond the acceleration limit (it dropped faster than the target may, or the wheel is beyond
+      # it). The request goes off for a while rather than this frame going out
+      if abs(angle - measured_angle) > hard or abs(angle) > max_angle_hard:
+        self.release_frames = RELEASE_FRAMES
+        request = False
+        self.shift = 0.
+    if not request:
+      # with the request off the angle is the wheel's own, within what the EPS accepts
+      angle = float(np.clip(measured_angle, -STEER_ANGLE_MAX, STEER_ANGLE_MAX))
+
+    self.full_force = request and not wound_down and not eps_over(self.eps_samples)
+    self.last_angle = angle
+    self.request = request
+    return AngleSteerOut(angle, request, 100 if self.full_force else 0)
