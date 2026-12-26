@@ -235,3 +235,7 @@ class CarStateSP:
   # outsideTempC is a temperature only while outsideTempValid; otherwise it is 0.0. Read only: nothing acts on it yet
   outsideTempC: float = auto_field()
   outsideTempValid: bool = auto_field()
+  # HL-FEAT(angle-limit): why the car controller ended a raised angle force limit in this drive (opendbc/sunnypilot/car/toyota/
+  # angle_steer.py RAISE_ENDED_*: 1 = EPS fault, 2 = the EPS went to standby from the raised force, 3 = controlsd), 0 = it did
+  # not. controlsd stores the setting back to 1500 on it
+  angleLimitEnded: int = auto_field()

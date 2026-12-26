@@ -14,7 +14,9 @@ from opendbc.car.toyota.values import CAR, NO_STOP_TIMER_CAR, TSS2_CAR, \
                                         CarControllerParams, ToyotaFlags
 from opendbc.can import CANPacker
 
-from opendbc.sunnypilot.car.toyota.angle_steer import AngleSteer, AngleSteerOut, angle_steer_latched, torque_feel_latched  # HL-FEAT(angle-steer)
+from opendbc.sunnypilot.car.toyota.angle_limit import latched_angle_limit  # HL-FEAT(angle-limit)
+from opendbc.sunnypilot.car.toyota.angle_steer import (RAISE_ENDED_CONTROLSD, AngleSteer, AngleSteerOut, angle_steer_latched,  # HL-FEAT(angle-steer)
+                                                       torque_feel_latched)
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarController
 from opendbc.sunnypilot.car.toyota.gas_interceptor import GasInterceptorCarController
@@ -99,7 +101,8 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     # HL-FEAT(torque-cap): cap 2. L, latched at car start in CarParamsSP.safetyParam bits 7-12, becomes the limiter's
     # STEER_MAX in a copy of self.params; self.params.STEER_MAX (1500) stays the scale everywhere. At code 0 steer_limits IS
     # self.params and there is no ease, so nothing new runs: today's car controller, byte for byte
-    self.torque_cap = torque_cap_from_safety_param(self.CP_SP.safetyParam)
+    # HL-FEAT(angle-limit): steered by angle, those bits carry the angle force limit, which is no torque limit
+    self.torque_cap = TORQUE_CAP_BASE if angle_steer_latched(self.CP_SP) else torque_cap_from_safety_param(self.CP_SP.safetyParam)
     self.steer_limits = self.params
     self.torque_cap_ease = None
     self.torque_cap_ended = False
@@ -111,7 +114,9 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.last_angle = 0
     # HL-FEAT(angle-steer): the Highlander steered by angle by the ToyotaAngleSteering switch. Latched at car start; None on
     # every other car and with the switch off, where nothing below runs
-    self.angle_steer = AngleSteer(self.CP, torque_feel_latched(self.CP_SP)) if angle_steer_latched(self.CP_SP) else None
+    self.angle_steer = None
+    if angle_steer_latched(self.CP_SP):
+      self.angle_steer = AngleSteer(self.CP, torque_feel_latched(self.CP_SP), latched_angle_limit(self.CP_SP))  # HL-FEAT(angle-limit)
     self.angle_steer_out = AngleSteerOut(0., False, 0)
     self.alert_active = False
     # HL-FIX(hud-alert-debounce): debounced steerRequired for the cluster's LDA_ALERT
@@ -313,12 +318,16 @@ class CarController(CarControllerBase, GasInterceptorCarController):
         apply_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
 
         if self.angle_steer is not None:
+          # HL-FEAT(angle-limit): controlsd has ended a raised force limit (it also stores the setting back to 1500)
+          if CC_SP.torqueCap.state in TORQUE_CAP_ENDED_STATES:
+            self.angle_steer.end_raise(RAISE_ENDED_CONTROLSD)
           # HL-FEAT(angle-steer): this mode's own rules for the angle, the request and the wind-down (angle_steer.py)
           self.angle_steer_out = self.angle_steer.update(lat_active, apply_angle, CS.torque_sensor_angle_deg,
                                                          CS.out.steeringRateDeg, CS.out.vEgoRaw, CS.out.steeringTorque,
                                                          CS.out.steeringTorqueEps, CS.out.steerFaultTemporary,
                                                          CS.eps_lta_state)
           self.last_angle = self.angle_steer_out.angle
+          CS.angle_limit_ended = self.angle_steer.raise_ended  # HL-FEAT(angle-limit): for controlsd, through carStateSP
         else:
           # Angular rate limit based on speed
           self.last_angle = apply_std_steer_angle_limits(apply_angle, self.last_angle, CS.out.vEgoRaw,

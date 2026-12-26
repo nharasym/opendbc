@@ -68,6 +68,7 @@ class CarState(CarStateBase, CarStateExt):
     self.torque_sensor_angle_deg = 0.
     # and the EPS's own word on whether it is steering by STEERING_LTA (EPS_STATUS.LTA_STATE: 5 active, 1 standby)
     self.eps_lta_state = 0
+    self.angle_limit_ended = 0  # HL-FEAT(angle-limit): written by the car controller, published one frame later
 
     # HL-FIX(lkas-button): was the camera's last LKAS_HUD its off look; None = no sample yet (the first is a baseline)
     self.lkas_hud_off: bool | None = None
@@ -155,6 +156,7 @@ class CarState(CarStateBase, CarStateExt):
     if self.CP.steerControlType == SteerControlType.angle:
       # HL-FEAT(angle-steer): only here: the DBCs of the cars that cannot steer by angle have no LTA_STATE
       self.eps_lta_state = int(cp.vl["EPS_STATUS"]["LTA_STATE"])
+      ret_sp.angleLimitEnded = self.angle_limit_ended  # HL-FEAT(angle-limit): what the car controller's rules decided
       ret.steerFaultTemporary = ret.steerFaultTemporary or cp.vl["EPS_STATUS"]["LTA_STATE"] in TEMP_STEER_FAULTS
       ret.steerFaultPermanent = ret.steerFaultPermanent or cp.vl["EPS_STATUS"]["LTA_STATE"] in PERM_STEER_FAULTS
 

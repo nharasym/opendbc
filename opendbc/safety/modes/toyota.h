@@ -416,7 +416,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
   //    pull hard against the driver and snap back on release. openpilot keeps it within 6 deg,
   //  - within TOYOTA_SP_LTA_MAX_TRACK_ERROR_FIRM while the driver pushes beyond TOYOTA_LTA_MAX_DRIVER_TORQUE (openpilot: 3 deg),
   //  - no request at all while the driver pushes beyond TOYOTA_SP_LTA_MAX_USER_TORQUE (openpilot drops it at that torque).
-  // The bounds are on where the target is, not on the EPS's force toward it: that is bounded by TOYOTA_LTA_MAX_MEAS_TORQUE.
+  // The bounds are on where the target is, not on the EPS's force toward it: that is bounded by toyota_lta_max_meas_torque.
   // With toyota_sp_angle_torque_feel the firm bound REPLACES comma's "no EPS torque while the driver pushes beyond
   // TOYOTA_LTA_MAX_DRIVER_TORQUE": the EPS may keep its torque under a firm hand, as it always could with torque steering
   // on this car, but only toward a target next to the wheel. Without it comma's rule holds as well.
@@ -437,7 +437,6 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
   const int TOYOTA_SP_LTA_MAX_TRACK_ERROR_FIRM = 70;  // 4 deg
   const int TOYOTA_SP_LTA_MAX_USER_TORQUE = 500;      // the car controller's MAX_USER_TORQUE
 
-  const int TOYOTA_LTA_MAX_MEAS_TORQUE = 1500;
   const int TOYOTA_LTA_MAX_DRIVER_TORQUE = 150;
 
   // longitudinal limits
@@ -558,7 +557,8 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
         tx = false;
       }
 
-      if (toyota_torque_over_limit(&safety.torque_meas, TOYOTA_LTA_MAX_MEAS_TORQUE) && (torque_wind_down != 0U)) {
+      // HL-FEAT(angle-limit): comma's 1500 unless this drive was started with a higher angle force limit (toyota_init)
+      if (toyota_torque_over_limit(&safety.torque_meas, safety_setup.toyota_lta_max_meas_torque) && (torque_wind_down != 0U)) {
         tx = false;
       }
     }
@@ -709,6 +709,9 @@ static safety_config toyota_init(uint16_t param) {
   const uint16_t TOYOTA_PARAM_SP_TORQUE_CAP_CODE_MAX = 46U;
   const int TOYOTA_TORQUE_CAP_BASE = 1500;
   const int TOYOTA_TORQUE_CAP_STEP = 50;
+  // HL-FEAT(angle-limit): comma's EPS torque limit for angle-steered cars, and the highest code of the angle force limit
+  const int TOYOTA_LTA_MAX_MEAS_TORQUE = 1500;
+  const uint16_t TOYOTA_PARAM_SP_ANGLE_LIMIT_CODE_MAX = 15U;
 
 #ifdef ALLOW_DEBUG
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
@@ -779,7 +782,18 @@ static safety_config toyota_init(uint16_t param) {
   if (torque_cap_code > TOYOTA_PARAM_SP_TORQUE_CAP_CODE_MAX) {
     torque_cap_code = 0U;
   }
-  safety_setup.toyota_steer_max = TOYOTA_TORQUE_CAP_BASE + (TOYOTA_TORQUE_CAP_STEP * (int)torque_cap_code);
+  // HL-FEAT(angle-limit): a car steered by angle has no torque limit: there the bits are the angle force limit's (below)
+  safety_setup.toyota_steer_max = TOYOTA_TORQUE_CAP_BASE + (safety_setup.toyota_lta ? 0 : (TOYOTA_TORQUE_CAP_STEP * (int)torque_cap_code));
+
+  // HL-FEAT(angle-limit): the EPS torque beyond which an angle-steered car may not ask for force. comma's 1500 on every car;
+  // the Highlander steered by the Angle Steering switch may be started with a higher one, 1500 + 50 * code for codes 1-15
+  // (1550-2250), and only under comma's hand rule, where a firm push winds the force down whatever the limit is. Every other
+  // code is 1500. This must decode exactly like latched_angle_limit in opendbc/sunnypilot/car/toyota/angle_limit.py. Set on
+  // every init and fixed until the next one, like the torque limit
+  safety_setup.toyota_lta_max_meas_torque = TOYOTA_LTA_MAX_MEAS_TORQUE;
+  if (safety_setup.toyota_sp_angle_steering && !safety_setup.toyota_sp_angle_torque_feel && (torque_cap_code <= TOYOTA_PARAM_SP_ANGLE_LIMIT_CODE_MAX)) {
+    safety_setup.toyota_lta_max_meas_torque += TOYOTA_TORQUE_CAP_STEP * (int)torque_cap_code;
+  }
 
   safety_config ret;
   if (safety_setup.toyota_secoc) {
