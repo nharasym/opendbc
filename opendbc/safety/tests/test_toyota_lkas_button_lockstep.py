@@ -15,6 +15,7 @@ A real Highlander CarInterface (its CANParser and carstate) and libsafety in Toy
 2. Every value of byte 0 with every LDA_ON_MESSAGE value after the off look, before it, and as the first sample.
 3. The car's own frames from logged drives, with the presses the driver made.
 4. Random frames with random restarts of both sides.
+5. Frames lost on one side only, and the panda alone starting over: the two agree again from the second common frame on.
 
 Mac only, in opendbc's safety suite: never in the device gate.
 """
@@ -165,6 +166,41 @@ class TestToyotaLkasButtonLockstep(unittest.TestCase):
       self.assertEqual(car, rule, d.hex())
       presses += car
     self.assertGreater(presses, 1500)
+
+  def test_frames_lost_on_one_side_only(self):
+    # what each side keeps is the look of its last frame, nothing older: a loss cannot leave them apart for longer
+    rng = random.Random(1226)
+    looks = [bytes.fromhex(data) for frames in DRIVES.values() for _, data, _ in frames]
+    both = Both()
+    apart = compared = presses = 0
+    synced = False   # both sides had the frame before this one
+    for _ in range(20_000):
+      d = rng.choice(looks)
+      r = rng.random()
+      if r < 0.01:
+        # the panda alone starts over (a reset, a new safety mode): its next frame is a baseline
+        both.safety.set_safety_hooks(CarParams.SafetyModel.toyota, EPS_SCALE)
+        both.safety.init_tests()
+        both.safety.set_mads_params(True, False, False)
+        synced = False
+      if 0.01 <= r < 0.06:
+        both.t += 10_000_000
+        both.ci.update([[both.t, [(LKAS_HUD, d, 2)]]])
+        synced = False
+      elif 0.06 <= r < 0.11:
+        both.safety.safety_rx_hook(libsafety_py.make_CANPacket(LKAS_HUD, 2, d))
+        synced = False
+      else:
+        car, panda, _ = both.press(d, idle=False)
+        if synced:
+          self.assertEqual(car, panda, d.hex())
+          compared += 1
+          presses += car
+        apart += car != panda
+        synced = True
+    self.assertGreater(compared, 15_000)
+    self.assertGreater(presses, 1500)
+    self.assertGreater(apart, 50)        # the losses did pull them apart, for that one frame
 
 
 if __name__ == "__main__":

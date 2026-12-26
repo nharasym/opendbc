@@ -33,6 +33,8 @@ SteerControlType = structs.CarParams.SteerControlType
 # So a press is: the off look -> LKAS_STATUS nonzero with the pulse (on), or any other look -> the off look (off).
 # The rule before this one read LKAS_STATUS edges alone: it missed the press out of the fault state and the press out
 # of the active state, and counted a blip that returned while the pulse was still set.
+# Never seen in those logs, so not known to keep to this: a blocked or adjusting camera, LDA_UNAVAILABLE_QUIET, another
+# LDA setting in the car's menu, the ignition going off, and any other car's camera.
 
 TEMP_STEER_FAULTS = (0, 9, 11, 21, 25)
 # - lka/lta msg drop out: 3 (recoverable)
