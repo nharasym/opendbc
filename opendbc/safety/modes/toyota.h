@@ -92,10 +92,12 @@
 #define TOYOTA_DASH_SPEED_BYTE 3
 #define TOYOTA_DASH_SENDS_PER_FRAME 30U
 
-// MADS LDA/LKAS button decode, state in SafetyState (safety.toyota_*):
-// LKAS_STATUS is a 2-bit signal (0 off, 1 standby, 2 active); 0xFF in toyota_last_lkas_status marks the
-// edge-tracker as unsynced so the first sample after (re)init only establishes a baseline and can never count
-#define TOYOTA_LKAS_STATUS_ACTIVE 2U
+// HL-FIX(lkas-button) MADS LDA/LKAS button decode, state in SafetyState (safety.toyota_*): toyota_lkas_hud_look is the look of the
+// camera's last LKAS_HUD, its off look or any other (on). Unsynced (the zero value, also after (re)init) makes the
+// first sample only a baseline that can never count
+#define TOYOTA_LKAS_HUD_UNSYNCED 0U
+#define TOYOTA_LKAS_HUD_OFF 1U
+#define TOYOTA_LKAS_HUD_ON 2U
 
 // HL-FEAT(brake-hold): hand-back from the PCM's standstill hold. openpilot/opendbc's sunnypilot/car/toyota/brake_hold.py
 // mirrors this machine exactly (lockstep test: tests/test_toyota_brake_hold_lockstep.py), read its docstring first.
@@ -205,7 +207,7 @@ static void toyota_brake_hold_res_sample(bool res) {
 
 static void toyota_rx_hook(const CANPacket_t *msg) {
   // a button pulse lasts exactly one processed message: clear it on the next rx of any
-  // address so back-to-back presses (each an LKAS_STATUS edge) each
+  // address so back-to-back presses (each a new LKAS_HUD look) each
   // form a distinct rising edge for the MADS layer — without this, the pulse persists
   // until the next 0x412 (~1s) and a rapid second press cannot produce a new edge
   if (safety.toyota_lda_button_pulse && (safety.mads_button_press == MADS_BUTTON_PRESSED)) {
@@ -329,38 +331,40 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
     UPDATE_VEHICLE_SPEED((float)speed / 4.0f * 0.01f * KPH_TO_MS);
   }
 
-  // MADS: the LDA/LKAS button is wired to the camera. Measured on-car (2023 Highlander, 2026-10):
-  // the camera's own LKAS_STATUS toggles 0 <-> nonzero on EVERY physical press, while
-  // LDA_ON_MESSAGE (the cluster's 6 s "LKA ON" pulse) rises only on the camera's on-edge and
-  // never on its off-edge. The camera also goes 1 -> 2 by itself ~2.6 s after an on-press at
-  // speed and self-cancels 2 -> 0 ~2 s later; a boot-time 0 -> 1 (LTA remembered on) has no pulse.
-  // So a press is: 0 -> nonzero WITH the pulse (on), or 1 -> 0 (off). 2 -> 0 and 1 <-> 2 are the
-  // camera's own moves. Mirror each press as a single-message button pulse for the MADS lateral
-  // grant. The first sample after (re)init only sets the baseline. A press counts regardless of
-  // ACC main: the physical button is fresh driver intent and stock LTA has no main-cruise
-  // requirement (openpilot mirrors this with allow_always); the acc_main FALLING edge still
-  // revokes lateral in the generic MADS layer (master off switch). openpilot's carstate applies
-  // the identical rule -- the two layers must stay in lockstep or the permission layers desync
-  // (EPS starvation). The previous LDA_ON_MESSAGE-change detector dropped every off-press made
-  // more than 6 s after the on-press and counted self-cancels inside its window as presses.
+  // HL-FIX(lkas-button) MADS: the LDA/LKAS button is wired to the camera. Measured on-car (2023 Highlander, every
+  // logged drive 2026-07 to 2026-12): each physical press switches the camera's own lane tracing on or off, and the
+  // LKAS_HUD it sends at once shows which. Off is one look only: LKAS_STATUS 0 with no lane lines (LEFT_LINE 0,
+  // RIGHT_LINE 0). Every other look is on: standby (1), active (2), a departure warning (3), and the looks that keep
+  // the lane lines with LKAS_STATUS 0: the fault state after the camera gave up steering (LDA_UNAVAILABLE, kept until
+  // the next press), a malfunction, and a blip of a few tenths of a second inside its active state. Every switch-on
+  // leaves the off look for a nonzero LKAS_STATUS with LDA_ON_MESSAGE (the cluster's 6 s "LKA ON" pulse) set in that
+  // frame; a camera that becomes ready with lane tracing remembered on has no pulse.
+  // So a press is: the off look -> LKAS_STATUS nonzero WITH the pulse (on), or any other look -> the off look (off).
+  // The camera's own moves between its on looks (1 <-> 2, its cancel 2 -> 0 with LDA_UNAVAILABLE, the blip and its
+  // return) are not presses. Mirror each press as a single-message button pulse for the MADS lateral grant. The
+  // first sample after (re)init only sets the baseline. A press counts regardless of ACC main: the physical button
+  // is fresh driver intent and stock LTA has no main-cruise requirement (openpilot mirrors this with allow_always);
+  // the acc_main FALLING edge still revokes lateral in the generic MADS layer (master off switch). openpilot's
+  // carstate applies the identical rule: the two layers must stay in lockstep or the permission layers desync
+  // (EPS starvation). The rule before this one read LKAS_STATUS edges alone: it missed the press out of the fault
+  // state and the press out of the active state, and counted a blip that returned while the pulse was still set.
   if (msg_matches(msg, 0x412U, 2U)) {
     const uint8_t lkas_status = (uint8_t)((msg->data[0] >> 6U) & 0x3U);
+    const uint8_t lane_lines = (uint8_t)((msg->data[0] >> 2U) & 0xFU);  // LEFT_LINE and RIGHT_LINE
     const uint8_t lda_on_message = (uint8_t)((msg->data[3] >> 6U) & 0x3U);
+    const bool hud_off = (lkas_status == 0U) && (lane_lines == 0U);
     bool pressed = false;
-    if ((safety.toyota_last_lkas_status != 0xFFU) && (lkas_status != safety.toyota_last_lkas_status)) {
-      // inside an edge the two cases are exclusive: a previous 0 means the new value is nonzero (the
-      // on-edge), a new 0 means the previous value was nonzero (the off-edge). Two independent ifs,
-      // no else-if and no empty else, to match upstream's style (#3753) and stay MISRA-clean.
-      if (safety.toyota_last_lkas_status == 0U) {
-        pressed = (lda_on_message != 0U);
-      }
-      if (lkas_status == 0U) {
-        pressed = (safety.toyota_last_lkas_status != TOYOTA_LKAS_STATUS_ACTIVE);
-      }
+    // two independent ifs, no else-if and no empty else, to match upstream's style (#3753) and stay MISRA-clean;
+    // an unsynced tracker takes neither
+    if (safety.toyota_lkas_hud_look == TOYOTA_LKAS_HUD_OFF) {
+      pressed = (lkas_status != 0U) && (lda_on_message != 0U);
+    }
+    if (safety.toyota_lkas_hud_look == TOYOTA_LKAS_HUD_ON) {
+      pressed = hud_off;
     }
     safety.mads_button_press = pressed ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     safety.toyota_lda_button_pulse = pressed;
-    safety.toyota_last_lkas_status = lkas_status;
+    safety.toyota_lkas_hud_look = hud_off ? TOYOTA_LKAS_HUD_OFF : TOYOTA_LKAS_HUD_ON;
   }
 }
 
@@ -717,7 +721,7 @@ static safety_config toyota_init(uint16_t param) {
   safety_setup.toyota_dbc_eps_torque_factor = (int)eps_factor;
 
   // reset MADS button tracking so a stale press cannot carry across a safety mode (re)init
-  safety.toyota_last_lkas_status = 0xFFU;
+  safety.toyota_lkas_hud_look = TOYOTA_LKAS_HUD_UNSYNCED;
   safety.toyota_lda_button_pulse = false;
   safety.mads_button_press = MADS_BUTTON_UNAVAILABLE;
 

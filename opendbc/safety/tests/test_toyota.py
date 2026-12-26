@@ -115,14 +115,23 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
       msgs.append(self._acc_state_msg(False))
     return msgs
 
-  def _lkas_hud_msg(self, status, pulse):
-    return self.packer.make_can_msg_safety("LKAS_HUD", 2, {"LKAS_STATUS": status, "LDA_ON_MESSAGE": pulse})
+  def _lkas_hud_msg(self, status, pulse, lines=None, unavailable=0):
+    # the camera draws lane lines (2 = outline) in every look but its off look: lines defaults to that
+    lines = (2 if status else 0) if lines is None else lines
+    left, right = lines if isinstance(lines, tuple) else (lines, lines)
+    values = {"LKAS_STATUS": status, "LDA_ON_MESSAGE": pulse, "LEFT_LINE": left, "RIGHT_LINE": right,
+              "LDA_UNAVAILABLE": unavailable}
+    return self.packer.make_can_msg_safety("LKAS_HUD", 2, values)
+
+  def _lkas_hud_frame(self, data):
+    # a camera frame as logged on the car (hex)
+    return libsafety_py.make_CANPacket(0x412, 2, bytes.fromhex(data))
 
   def _lkas_button_msg(self, enabled):
-    # The LDA/LKAS button is wired to the camera: every physical press toggles the camera's own
-    # LKAS_STATUS 0 <-> 1, and the on-edge carries the LDA_ON_MESSAGE pulse. enabled=True sends a
-    # genuine new press (the next edge: 0 -> 1 with the pulse, or 1 -> 0); enabled=False re-sends
-    # the current state, which registers the button release (NOT_PRESSED) without being a press.
+    # The LDA/LKAS button is wired to the camera: every physical press switches the camera's own lane tracing on
+    # or off. enabled=True sends a genuine new press (the next look: standby with the LDA_ON_MESSAGE pulse, or the
+    # off look); enabled=False re-sends the current look, which registers the button release (NOT_PRESSED) without
+    # being a press.
     status = getattr(self, "_lkas_status", 0)
     if enabled:
       status = 0 if status else 1
@@ -168,10 +177,20 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     self.safety.set_controls_allowed_lateral(False)
     self.safety.set_controls_requested_lateral(False)
 
-  def test_lda_button_on_and_off_edges_are_presses(self):
-    """A press is an LKAS_STATUS edge of the camera's own state: 0 -> 1 with the pulse (on) and
-    1 -> 0 (off). Measured 2026-10: the off-press is NOT visible on LDA_ON_MESSAGE when it comes
-    more than 6 s after the on-press -- the old pulse-change detector dropped it (double press)."""
+  def _lda_press(self, msg, pressed, text=""):
+    """One camera frame; whether it counted as a press, and (when it did) that it granted lateral. Then the bus's next
+    message, which ends the one-message pulse, and the grant taken back for the next frame under test."""
+    self._rx(msg)
+    self.assertEqual(1 if pressed else 0, self.safety.get_mads_button_press(), text)
+    self.assertEqual(pressed, self.safety.get_controls_allowed_lateral(), text)
+    self._rx(self._speed_msg(0))
+    self.assertEqual(0, self.safety.get_mads_button_press(), text)
+    self._lda_reset_grant()
+
+  def test_lda_button_on_and_off_presses(self):
+    """HL-FIX(lkas-button): a press switches the camera's lane tracing: out of its off look (LKAS_STATUS 0, no lane
+    lines) to a nonzero LKAS_STATUS with the pulse (on), or from any other look into the off look (off). The
+    off-press is NOT visible on LDA_ON_MESSAGE when it comes more than 6 s after the on-press."""
     self.safety.set_mads_params(True, False, False)
     self._prep_lda_button_grant_path()
 
@@ -179,7 +198,7 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     self.assertEqual(1, self.safety.get_mads_button_press())
     self.assertTrue(self.safety.get_controls_allowed_lateral())
 
-    self._rx(self._lkas_hud_msg(1, 1))                 # repeat: no edge, no press
+    self._rx(self._lkas_hud_msg(1, 1))                 # repeat: nothing new, no press
     self.assertEqual(0, self.safety.get_mads_button_press())
     self.safety.set_timer(int(6.5 * 1e6))
     self._rx(self._lkas_hud_msg(1, 0))                 # the pulse timing out 6 s later: not a press
@@ -198,31 +217,115 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     self.assertEqual(1, self.safety.get_mads_button_press())
     self.assertTrue(self.safety.get_controls_allowed_lateral())
 
-  def test_lda_camera_self_cancel_is_not_a_press(self):
-    """~2.6 s after an on-press at speed the camera goes 1 -> 2 (active) by itself and ~2 s later
-    cancels 2 -> 0, both without a press; counting either phantom-toggled steering (route ec)."""
+    self._rx(self._speed_msg(0))
+    self._lda_reset_grant()
+    # any status with any pulse value is the on-press, and a status makes a look "on" with or without lane lines
+    for status, pulse, lines in itertools.product((1, 2, 3), (1, 2, 3), (2, 0)):
+      self._lda_press(self._lkas_hud_msg(0, 0), True, (status, pulse, lines))
+      self._lda_press(self._lkas_hud_msg(status, pulse, lines=lines), True, (status, pulse, lines))
+      self._lda_press(self._lkas_hud_msg(0, 0), True, (status, pulse, lines))
+      self._lda_press(self._lkas_hud_msg(status, 0, lines=lines), False, (status, pulse, lines))  # no pulse: no press
+
+  def test_lda_camera_own_moves_are_not_presses(self):
+    """About 4 s after an on-press with cruise engaged the camera goes 1 -> 2 (active) by itself and about 2 s later
+    gives up: LKAS_STATUS 0 with the lane lines kept and LDA_UNAVAILABLE, held until the next press. None of it is a
+    press; counting any of it toggled steering without the driver (route ec)."""
     self.safety.set_mads_params(True, False, False)
     self._prep_lda_button_grant_path()
     self._rx(self._lkas_hud_msg(1, 1))                 # on-press
     self.assertEqual(1, self.safety.get_mads_button_press())
     self._rx(self._speed_msg(0))
-    self._rx(self._lkas_hud_msg(2, 1))                 # camera active: not a press
+    self._rx(self._lkas_hud_msg(2, 1, lines=1))        # camera active: not a press
     self.assertEqual(0, self.safety.get_mads_button_press())
-    self._rx(self._lkas_hud_msg(2, 0))
+    self._rx(self._lkas_hud_msg(1, 1))                 # back to standby
     self.assertEqual(0, self.safety.get_mads_button_press())
-    self._rx(self._lkas_hud_msg(0, 0))                 # self-cancel from active: not a press
+    self._rx(self._lkas_hud_msg(2, 1, lines=1))        # active again
+    self.assertEqual(0, self.safety.get_mads_button_press())
+    self._rx(self._lkas_hud_msg(2, 0, lines=1))
+    self.assertEqual(0, self.safety.get_mads_button_press())
+    self._rx(self._lkas_hud_msg(0, 0, lines=2, unavailable=1))    # it gives up: the fault look, not a press
     self.assertEqual(0, self.safety.get_mads_button_press())
     self.assertTrue(self.safety.get_controls_allowed_lateral())   # the earlier grant stands
+    self._rx(self._lkas_hud_msg(0, 0, lines=2, unavailable=1))
+    self.assertEqual(0, self.safety.get_mads_button_press())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
     self._rx(self._speed_msg(0))
     self._lda_reset_grant()
-    self._rx(self._lkas_hud_msg(1, 1))                 # the driver's next press from the canceled state counts
-    self.assertEqual(1, self.safety.get_mads_button_press())
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self._lda_press(self._lkas_hud_msg(3, 0, lines=(1, 3)), False, "departure warning")
+    self._lda_press(self._lkas_hud_msg(0, 0, lines=2, unavailable=1), False, "the cancel out of the warning")
+
+  def test_lda_press_out_of_the_fault_look(self):
+    """HL-FIX(lkas-button): in the fault look (LKAS_STATUS 0, lane lines 2 / 2, LDA_UNAVAILABLE) a press only clears
+    it: the frame is the off look, LKAS_STATUS stays 0. It is a press; the next one is the camera's on-press."""
+    self.safety.set_mads_params(True, False, False)
+    self._prep_lda_button_grant_path()
+    self._lda_press(self._lkas_hud_msg(2, 1, lines=1), True, "on-press, straight to active")
+    self._lda_press(self._lkas_hud_msg(0, 0, lines=2, unavailable=1), False, "the camera gives up")
+    self._lda_press(self._lkas_hud_msg(0, 0, lines=2, unavailable=1), False, "and stays so")
+    self._lda_press(self._lkas_hud_msg(0, 0), True, "the press that clears it")
+    self._lda_press(self._lkas_hud_msg(0, 0), False, "repeat")
+    self._lda_press(self._lkas_hud_msg(1, 1), True, "the next press: on")
+    # the flag is not part of the rule: lane lines without it are still on, the off look with it is still off
+    self._lda_press(self._lkas_hud_msg(0, 0, lines=2, unavailable=0), False, "lines kept, no flag")
+    self._lda_press(self._lkas_hud_msg(0, 0, lines=0, unavailable=1), True, "no lines, flag set")
+    self._lda_press(self._lkas_hud_msg(0, 0, lines=0, unavailable=0), False, "the flag going by itself")
+
+  def test_lda_press_out_of_the_active_state(self):
+    """HL-FIX(lkas-button): an off-press while the camera is in its own active state: LKAS_STATUS 2 -> the off look,
+    without LDA_UNAVAILABLE. The camera's own way out of active keeps the lane lines."""
+    self.safety.set_mads_params(True, False, False)
+    self._prep_lda_button_grant_path()
+    self._lda_press(self._lkas_hud_msg(1, 1), True, "on")
+    self._lda_press(self._lkas_hud_msg(2, 0, lines=1), False, "active")
+    self._lda_press(self._lkas_hud_msg(0, 0), True, "off out of active")
+    self._lda_press(self._lkas_hud_msg(2, 1, lines=1), True, "on, straight to active")
+    self._lda_press(self._lkas_hud_msg(0, 0), True, "off inside the pulse")
+
+  def test_lda_looks_that_keep_a_lane_line_are_on(self):
+    """HL-FIX(lkas-button): LKAS_STATUS 0 with either lane line drawn is not the off look (the camera's blip inside
+    its active state, a malfunction). Reaching it is no press, its return is no press even with the pulse still set,
+    and leaving it for the off look is the driver's off-press."""
+    self.safety.set_mads_params(True, False, False)
+    for lines in ((2, 2), (1, 1), (2, 0), (0, 2), (1, 0), (0, 1), (3, 0), (0, 3), (1, 2)):
+      self._reset_safety_hooks()
+      self.safety.init_tests()
+      self.safety.set_mads_params(True, False, False)
+      self._prep_lda_button_grant_path()
+      self._lda_press(self._lkas_hud_msg(2, 1, lines=1), True, lines)
+      self._lda_press(self._lkas_hud_msg(0, 1, lines=lines), False, lines)   # the blip: status 0, lines kept
+      self._lda_press(self._lkas_hud_msg(2, 1, lines=1), False, lines)       # its return with the pulse still set
+      self._lda_press(self._lkas_hud_msg(0, 0, lines=lines), False, lines)
+      self._lda_press(self._lkas_hud_msg(1, 1), False, lines)                # and to standby
+      self._lda_press(self._lkas_hud_msg(0, 0, lines=lines), False, lines)
+      self._lda_press(self._lkas_hud_msg(0, 0), True, lines)                 # the off-press out of it
+      self._lda_press(self._lkas_hud_msg(0, 1, lines=lines), False, lines)   # out of the off look, status still 0
+      self._lda_press(self._lkas_hud_msg(0, 0), True, lines)
+
+  def test_lda_logged_frames(self):
+    """HL-FIX(lkas-button): the car's own frames. Route 000001e2 (2026-12-25, cruise engaged): on-press, the camera
+    gives up, the press that clears the fault look, on-press. Route 000001e3: the blip inside the active state with
+    the pulse still set, then the camera gives up and the driver presses off and on. Route 0000001b: a malfunction."""
+    self.safety.set_mads_params(True, False, False)
+    self._prep_lda_button_grant_path()
+    for data, pressed in (("00040c0f102c0010", False), ("95040c4f102c0010", True), ("28140d0d102c0010", False),
+                          ("28040d07102c0010", False), ("00040c05102c0010", True), ("68040c4d102c0010", True),
+                          ("95040c4d102c0010", False), ("a9040c4d102c0010", False), ("68040c4f102c0010", False),
+                          ("95040c47102c0010", False), ("95040c07102c0010", False), ("28140d07102c0010", False),
+                          ("28040d07102c0010", False), ("00040c0f102c0010", True), ("68040c4f102c0010", True),
+                          # 000001e3 from 419.84 s
+                          ("95040c43102c0010", False), ("a9140c43102c0010", False), ("95140c43102c0010", False),
+                          ("15140c43102c0010", False), ("15040c43102c0010", False), ("95040c43102c0010", False),
+                          ("95040c03102c0010", False), ("28140d03102c0010", False), ("28040d03102c0010", False),
+                          ("00040c00102c0010", True), ("68040c47102c0010", True),
+                          # 0000001b: malfunction out of standby, and the press out of it
+                          ("68040c0f102c0010", False), ("28840c0d102c0010", False), ("28840c03102c0010", False),
+                          ("00040c01102c0010", True), ("68040c41102c0010", True)):
+      self._lda_press(self._lkas_hud_frame(data), pressed, data)
 
   def test_lda_button_first_sample_is_baseline_only(self):
-    """The first LKAS_HUD after (re)init only sets the baseline: a camera that remembers LTA on
-    (status 1) must not grant, and a boot-time 0 -> 1 without the pulse is the camera becoming
-    ready, not a press. The remembered-on state's own next edge (1 -> 0) IS the driver's press."""
+    """The first LKAS_HUD after (re)init only sets the baseline, whatever it shows: a camera that remembers lane
+    tracing on (status 1) must not grant, nor one seen first inside its pulse or in its fault look. Out of the off
+    look without the pulse is the camera becoming ready, not a press. The next real press counts."""
     self.safety.set_mads_params(True, False, False)
     self.safety.set_acc_main_on(True)
     self._rx(self._speed_msg(0))  # consume the acc_main rising edge grant
@@ -239,10 +342,24 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     self.safety.set_mads_params(True, False, False)
     self._lda_reset_grant()
     self._rx(self._lkas_hud_msg(0, 0))
+    self.assertEqual(0, self.safety.get_mads_button_press())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
     self._rx(self._speed_msg(0))
     self._rx(self._lkas_hud_msg(1, 0))                 # camera becomes ready with LTA on, no pulse: not a press
     self.assertEqual(0, self.safety.get_mads_button_press())
     self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+    for first, nxt in ((self._lkas_hud_msg(1, 1), self._lkas_hud_msg(0, 0)),
+                       (self._lkas_hud_msg(2, 1, lines=1), self._lkas_hud_msg(0, 0)),
+                       (self._lkas_hud_msg(0, 0, lines=2, unavailable=1), self._lkas_hud_msg(0, 0)),
+                       (self._lkas_hud_msg(0, 0), self._lkas_hud_msg(1, 1))):
+      self._reset_safety_hooks()
+      self.safety.init_tests()
+      self.safety.set_mads_params(True, False, False)
+      self._lda_reset_grant()
+      self._lda_press(first, False, "the first sample")
+      self._lda_press(first, False, "its repeat")
+      self._lda_press(nxt, True, "the next press")
 
   def test_lda_button_grants_without_acc_main(self):
     """A physical LDA press must grant lateral even with ACC main off (stock-LTA parity:
