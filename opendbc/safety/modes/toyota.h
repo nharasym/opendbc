@@ -338,7 +338,8 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
   // the lane lines with LKAS_STATUS 0: the fault state after the camera gave up steering (LDA_UNAVAILABLE, kept until
   // the next press), a malfunction, and a blip of a few tenths of a second inside its active state. Every switch-on
   // leaves the off look for a nonzero LKAS_STATUS with LDA_ON_MESSAGE (the cluster's 6 s "LKA ON" pulse) set in that
-  // frame; a camera that becomes ready with lane tracing remembered on has no pulse.
+  // frame; a camera that becomes ready with lane tracing remembered on has no pulse. Not in those logs: a blocked or
+  // adjusting camera, another LDA setting in the car's menu, any other car's camera.
   // So a press is: the off look -> LKAS_STATUS nonzero WITH the pulse (on), or any other look -> the off look (off).
   // The camera's own moves between its on looks (1 <-> 2, its cancel 2 -> 0 with LDA_UNAVAILABLE, the blip and its
   // return) are not presses. Mirror each press as a single-message button pulse for the MADS lateral grant. The
