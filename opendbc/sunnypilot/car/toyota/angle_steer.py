@@ -37,6 +37,21 @@ hand (tapered in between). A target far from the wheel is what makes an EPS in a
 snap back on release, and fault. How hard the EPS pulls toward a target inside the window is the EPS's own doing; what
 bounds that is the measured-torque ceiling.
 
+The ceiling (HL-FEAT(angle-limit)). The only way to make this EPS give less force at once is TORQUE_WIND_DOWN 0, and it
+costs far more than it asks for: on the first angle drive (2026-12-26) every wind-down at the ceiling, 60 to 160 ms long,
+made the EPS shed force for another 460 to 580 ms after full force was asked for again, from about 1550 to 420-660. In a
+long curve that left 1110 of the 1500 on average, and at 69 mph the car drifted to the lane line. So the ceiling is not
+where the force is cut, it is where it is not allowed to go:
+  - force_lead_max: the EPS's force grows with how far the target is ahead of the wheel (on that drive: not at all within
+    0.3 deg, by about 250 units/s at 1 deg, by 750-900 at 6 deg). From 400 under the ceiling the target may lead the wheel
+    by less and less, in the direction of the force only, down to where the force neither grows nor falls. The force levels
+    off about a tenth under the ceiling and stays there for as long as the curve needs it.
+  - eps_over: the wind-down is the last resort, for a force that stays beyond the ceiling and for one that a pothole or a hand
+    throws there from next to nothing, or swings through zero. One or two samples beyond it, which is what two of that drive's
+    four touches were and what a bump in a held curve makes, wind nothing down: the panda counts six in a row.
+The ceiling is comma's 1500 unless the ToyotaAngleSteeringForce setting raised it (angle_limit.py). An EPS that faults while
+steering, or that goes to standby from a force above 1500, ends the raise for the drive.
+
 The hand rules, under a firm hand (DRIVER_FIRM):
   - torque-like (ToyotaAngleSteeringTorqueFeel on): nothing else changes. The EPS keeps its force and keeps carrying
     the curve under the hand, as torque steering does. The panda allows force there only inside its firm tracking bound.
@@ -64,10 +79,10 @@ wheel means every next frame is refused too. Two things keep that from lasting:
 What the panda may still refuse, one frame each time, without putting the two out of step:
   - a torque that swings beyond its limit on both sides within two sensor samples when the panda has BOTH before we
     have either (the car side 40 ms or more behind the panda),
-  - an EPS torque that touches the ceiling, stays within EPS_SWING_DROP of it for three or four samples (three when the
-    car's sensor frame falls between two of our STEERING_LTA frames) and then jumps beyond the ceiling on the other side
-    in one sample, with the panda a sample ahead (eps_over's short hold has run out and nothing has shown the swing
-    yet; a longer hold would cost torque in every curve at the ceiling).
+  - an EPS torque that was already up, touches the ceiling and swings beyond it on the other side with no sample past zero in
+    between, with the panda a sample ahead (nothing has shown the swing yet). 40 h of logs hold two. Winding down at every
+    touch that came or went fast would cover it, and costs a half-second drop at every bump in a loaded curve (74 in the same
+    logs; review of r114, finding 1).
 This car's logs (24.7 h of steering) hold seven EPS-torque swings beyond the ceiling, six with the two extremes on
 neighbouring samples and one with one sample between, and no such driver-torque swing.
 
@@ -105,8 +120,19 @@ MAX_ANGLE_RATE = 1.0         # deg per STEERING_LTA frame
 SPEED_TOLERANCE = 0.75       # m/s
 
 # the measured EPS torque ceiling: comma's value for angle cars and the panda's TOYOTA_LTA_MAX_MEAS_TORQUE. Its own name
-# here because the torque path's STEER_MAX is the same number for a different thing
+# here because the torque path's STEER_MAX is the same number for a different thing. HL-FEAT(angle-limit): the default of
+# the ceiling; a drive may be latched to a higher one (angle_limit.py)
 LTA_MAX_MEAS_TORQUE = 1500
+
+# HL-FEAT(angle-limit): how far the target may lead the wheel as the force nears the ceiling (module text, "The ceiling").
+# The force is judged where it will be in SOFT_LOOKAHEAD if it keeps rising as it does now: the EPS answers a target about
+# 0.1 s later and builds up to 2200 units/s. The points were chosen against an EPS built from the first angle drive
+# (tests/test_toyota_angle_steer_loop.py): a steeper curve hunts, one that starts later runs into the ceiling
+SOFT_LOOKAHEAD = 0.15                  # s
+SOFT_UNDER = (400., 250., 60., -40.)   # the expected force, units under the ceiling
+SOFT_LEAD = (6., 2., 0.6, 0.)          # deg, the lead allowed there: TRACK_ERROR_MAX first, about 0.6 holds the force
+SOFT_FORCE_OBS = 6           # observations (60 ms, three sensor samples) averaged for the force
+SOFT_RISE_OBS = 10           # observations (100 ms) between the two averages the rise is taken from
 
 # the wheel must be inside what the EPS accepts
 WINDOW_OUT = 94.9            # deg, request off beyond this
@@ -152,8 +178,8 @@ TAPER_FRAMES = int(1.0 / DT_LTA)
 PANDA_SAMPLES = 6
 HOLD_FRAMES = PANDA_SAMPLES + 2        # a driver sample beyond a limit counts for this many STEERING_LTA frames (160 ms)
 SWING_FRAMES = int(0.3 / DT_LTA)       # and a swing for this long, which outlasts the panda's window with samples missing
-EPS_HOLD_FRAMES = 3                    # an EPS sample at the ceiling counts for this many frames (see eps_over)
-EPS_SWING_DROP = 300                   # or for HOLD_FRAMES once the torque has been this far under the ceiling since
+EPS_OVER_OBS = 6                       # observations in a row at the ceiling (60 ms) that wind the torque down (see eps_over)
+EPS_QUIET = 0.2                        # of the ceiling: a torque whose mean was under this before it touched the ceiling was thrown there
 OBSERVATIONS = LTA_STEP                # observe() calls per STEERING_LTA frame: the windows below are kept in observations
 
 # driver torque
@@ -173,6 +199,13 @@ SPRING_MAX_LAT_ACCEL = 1.0          # m/s2
 SPRING_MAX_DEG_PER_UNIT = 0.04      # deg per unit
 SPRING_RATE = 15.0                  # deg/s, how fast the shift may change
 SPRING_FILTER_RC = 0.1              # s, on the driver torque
+
+# HL-FEAT(angle-limit): why a raised ceiling ended (carStateSP.angleLimitEnded)
+RAISE_NOT_ENDED = 0
+RAISE_ENDED_FAULT = 1       # an EPS fault while steering
+RAISE_ENDED_STANDBY = 2     # the EPS went to standby from a force above comma's ceiling, with the request set
+RAISE_ENDED_CONTROLSD = 3   # controlsd says so
+FORCE_RECENT_FRAMES = int(1.0 / DT_LTA)   # a standby this soon after a force above comma's ceiling is the raise's
 
 # fallback rule
 HAND_RECENT_FRAMES = int(1.0 / DT_LTA)    # a fault this soon after a pressed hand latches the fallback
@@ -247,25 +280,52 @@ def hard_hand(driver_samples) -> bool:
   return recent_over(driver_samples, DRIVER_MAX - 0.5, SWING_FRAMES)
 
 
-def eps_over(eps_samples) -> bool:
-  """Whether the EPS torque must be wound down:
-    - a sample at the ceiling in our last EPS_HOLD_FRAMES. A torque that stays at the ceiling is seen by its newest sample
-      five samples before the panda can count it, so this hold is short on purpose: every frame of wind-down is torque
-      lost in the curve that needed it,
-    - a sample at the ceiling in our last HOLD_FRAMES when the torque has since been EPS_SWING_DROP or more under the
-      ceiling on that side. The EPS winds its torque down far slower than that, so this is a torque that swings (a
-      pothole), and the sample beyond the ceiling on the other side may be next: the panda has it a sample before we do,
-      and its window still holds the first,
+def eps_over(eps_samples, ceiling: float = LTA_MAX_MEAS_TORQUE) -> bool:
+  """Whether the EPS torque must be wound down (HL-FEAT(angle-limit): the last resort, see "The ceiling" above):
+    - the torque has been at the ceiling, on one side, for the last EPS_OVER_OBS observations in a row. The panda refuses at
+      six sensor samples in a row, which span 100 ms, so 60 ms of them here leave it 40 ms to be ahead of us. The first
+      sample under the ceiling ends it: the panda's window holds that sample for five more,
+    - a torque that was thrown there (a pothole, a wheel torn round by hand): beyond the ceiling in our last HOLD_FRAMES, and
+      either next to nothing on that side before (its mean over the HOLD_FRAMES before that sample under EPS_QUIET of the
+      ceiling) or past zero at any time since. The sample beyond the ceiling on the other side may be next, the panda has it
+      before we do, and its window still holds the first. Where the force was next to nothing no curve needed it, so this
+      costs nothing; a bump in a loaded curve moves the torque by hundreds of units both ways, and its mean stays,
     - a swing beyond the ceiling on both sides in our last SWING_FRAMES."""
-  limit = LTA_MAX_MEAS_TORQUE - 0.5
-  if recent_over(eps_samples, limit, EPS_HOLD_FRAMES) or swings_over(eps_samples, limit):
-    return True
-  held = list(eps_samples)[-HOLD_FRAMES * OBSERVATIONS:]
-  touches = [i for i, x in enumerate(held) if abs(x) > limit]
-  if not touches:
+  limit = ceiling - 0.5
+  if not eps_samples or (max(eps_samples) <= limit and min(eps_samples) >= -limit):  # nothing at the ceiling: the usual case
     return False
-  side = math.copysign(1., held[touches[-1]])
-  return any(x * side < LTA_MAX_MEAS_TORQUE - EPS_SWING_DROP for x in held[touches[-1] + 1:])
+  samples = list(eps_samples)
+  last = samples[-EPS_OVER_OBS:]
+  if len(last) == EPS_OVER_OBS and (min(last) > limit or max(last) < -limit):
+    return True
+  if swings_over(samples, limit):
+    return True
+  for i in range(max(len(samples) - HOLD_FRAMES * OBSERVATIONS, 0), len(samples)):
+    if abs(samples[i]) > limit:
+      side = math.copysign(1., samples[i])
+      before = samples[max(i - HOLD_FRAMES * OBSERVATIONS, 0):i]
+      if (before and sum(before) * side < EPS_QUIET * ceiling * len(before)) or any(x * side < 0. for x in samples[i + 1:]):
+        return True
+  return False
+
+
+def force_lead_max(eps_samples, ceiling: float = LTA_MAX_MEAS_TORQUE) -> tuple[float, float]:
+  """HL-FEAT(angle-limit): how far the target may be ahead of the wheel to the right and to the left (deg, both positive),
+  from the EPS force and its rise (module text, "The ceiling"). TRACK_ERROR_MAX on both sides while the force is well under
+  the ceiling; the side the force pushes to shrinks as it comes near, the other side never does."""
+  samples = list(eps_samples)
+  if not samples:
+    return TRACK_ERROR_MAX, TRACK_ERROR_MAX
+  now = samples[-SOFT_FORCE_OBS:]
+  force = sum(now) / len(now)
+  side = math.copysign(1., force)
+  rise = 0.
+  if len(samples) >= SOFT_FORCE_OBS + SOFT_RISE_OBS:
+    before = samples[-SOFT_FORCE_OBS - SOFT_RISE_OBS:-SOFT_RISE_OBS]
+    rise = max((force - sum(before) / len(before)) * side, 0.) / (SOFT_RISE_OBS * DT_CTRL)
+  expected = abs(force) + rise * SOFT_LOOKAHEAD
+  lead = float(np.interp(expected, [ceiling - under for under in SOFT_UNDER], SOFT_LEAD))
+  return (TRACK_ERROR_MAX, lead) if side > 0 else (lead, TRACK_ERROR_MAX)
 
 
 def track_error_max(driver_torque: float) -> float:
@@ -294,10 +354,14 @@ class AngleSteerOut(NamedTuple):
 class AngleSteer:
   """One instance per drive, in the car controller. update() once per STEERING_LTA frame."""
 
-  def __init__(self, CP, torque_feel: bool):
+  def __init__(self, CP, torque_feel: bool, max_meas_torque: int = LTA_MAX_MEAS_TORQUE):
     self.VM = VehicleModel(CP)
     self.limits = _Limits(ANGLE_LIMITS_VM)
     self.torque_feel = torque_feel
+    self.max_meas_torque = max_meas_torque  # HL-FEAT(angle-limit): the ceiling, latched at car start (angle_limit.py)
+    self.raise_ended = RAISE_NOT_ENDED
+    self.raised_force_frames = 0  # frames left in which a standby counts as coming from a force above comma's ceiling
+    self.quit_frames = 0          # frames in a row with the EPS in standby after it was steering in this run of the request
 
     self.last_angle = 0.
     self.request = False
@@ -329,11 +393,22 @@ class AngleSteer:
     self.letgo_wind_frames = 0
     self.letgo_calm_frames = 0
 
+  def end_raise(self, why: int) -> None:
+    """HL-FEAT(angle-limit): comma's ceiling for the rest of the drive. The panda keeps the higher one it was started with,
+    which allows everything the lower one does."""
+    if self.max_meas_torque > LTA_MAX_MEAS_TORQUE:
+      carlog.error(f"angle steer: force limit {self.max_meas_torque} back to {LTA_MAX_MEAS_TORQUE} for the rest of the drive, reason {why}")
+      self.max_meas_torque = LTA_MAX_MEAS_TORQUE
+      self.raise_ended = why
+
   def _update_fallback(self, pressed: bool, steer_fault: bool) -> None:
     """Latches the fallback on an EPS fault that begins within a second of both a set request and a pressed hand, unless
-    the wheel was fast just before: that fault is the fast wheel's, whatever the hand rule."""
+    the wheel was fast just before: that fault is the fast wheel's, whatever the hand rule. HL-FEAT(angle-limit): any EPS
+    fault that begins within a second of a set request ends a raised force limit, whatever its cause."""
     self.hand_frames = HAND_RECENT_FRAMES if pressed else max(self.hand_frames - 1, 0)
     self.steered_frames = HAND_RECENT_FRAMES if self.request else max(self.steered_frames - 1, 0)
+    if steer_fault and not self.fault_prev and self.steered_frames > 0:
+      self.end_raise(RAISE_ENDED_FAULT)
     if (steer_fault and not self.fault_prev and self.hand_frames > 0 and self.steered_frames > 0 and
         self.fast_recent_frames == 0 and not self.fallback):
       self.fallback = True
@@ -365,9 +440,15 @@ class AngleSteer:
     How long standby is waited for: WATCHDOG_START_FRAMES until the EPS has been active in this run of the request (a
     fixed time, whatever earlier starts took: starts may differ), WATCHDOG_FRAMES after."""
     if not self.request or eps_state is None or self.watchdog_off:
-      self.standby_frames = 0
+      self.standby_frames = self.quit_frames = 0
       self.was_active = False
       return
+    # HL-FEAT(angle-limit): an EPS that was steering and gives up from a force above comma's ceiling, without a fault, would do it
+    # again and again, half a second without steering each time: the raise ends. Counted whether or not the force is wound down
+    # (a hand that goes firm at that moment winds it down). In the first drives' 62 minutes it never read standby after active
+    self.quit_frames = self.quit_frames + 1 if self.was_active and eps_state == EPS_LTA_STANDBY else 0
+    if self.quit_frames >= WATCHDOG_FRAMES and self.raised_force_frames > 0:
+      self.end_raise(RAISE_ENDED_STANDBY)
     if not self.full_force:
       self.standby_frames = 0
       return
@@ -425,6 +506,9 @@ class AngleSteer:
     driver = abs(driver_torque)
 
     self.release_frames = max(self.release_frames - 1, 0)
+    self.raised_force_frames = max(self.raised_force_frames - 1, 0)
+    if self.request and recent_over(self.eps_samples, LTA_MAX_MEAS_TORQUE, 1):
+      self.raised_force_frames = FORCE_RECENT_FRAMES
     self._update_watchdog(eps_state)
     if not numbers_ok:
       self.release_frames = RELEASE_FRAMES
@@ -490,6 +574,9 @@ class AngleSteer:
       # angle sent. (comma's own limiter applies the acceleration limit after the rate limit, so a limit that drops with
       # a rising speed moves the angle in one step, which the panda's rate limit then refuses.)
       target = float(np.clip(desired_angle + self.shift, measured_angle - window, measured_angle + window))
+      # HL-FEAT(angle-limit): and no further ahead of the wheel than the force leaves room for
+      lead_right, lead_left = force_lead_max(self.eps_samples, self.max_meas_torque)
+      target = float(np.clip(target, measured_angle - lead_right, measured_angle + lead_left))
       if wound_down:
         target = measured_angle  # a hand rule has wound the force down: the wheel's own angle (module text)
       target = float(np.clip(target, -max_angle, max_angle))
@@ -505,7 +592,7 @@ class AngleSteer:
       # with the request off the angle is the wheel's own, within what the EPS accepts
       angle = float(np.clip(measured_angle, -STEER_ANGLE_MAX, STEER_ANGLE_MAX))
 
-    self.full_force = request and not wound_down and not eps_over(self.eps_samples)
+    self.full_force = request and not wound_down and not eps_over(self.eps_samples, self.max_meas_torque)
     self.last_angle = angle
     self.request = request
     return AngleSteerOut(angle, request, 100 if self.full_force else 0)

@@ -8,11 +8,12 @@ speeds from parking to the highway, and requires that a hand that pushes the whe
 comes to rest, that the wheel ends between openpilot's line and where the hand wants it, and that it goes back to
 openpilot's line when the hand lets go.
 
-Under the torque-like hand rule that holds for every case but two, and those two are not the spring: a stiff and slow EPS
-(500 units per deg, 0.12 s) under a stiff hand far off the line reaches the measured-torque ceiling inside the firm
-tracking window, and comma's wind-down at the ceiling (eps_over) makes its torque saw between about 1280 and 1500. The
-test names that case, bounds it (under 0.5 deg of wheel, the request never off) and shows it is the ceiling's doing: with
-the ceiling rule cut out the same two cases rest.
+Under the torque-like hand rule that holds for every case but eight, and those eight are not the spring: a stiff EPS (500
+units per deg) under a stiff hand far off the line comes near the measured-torque ceiling inside the firm tracking window,
+and the easing under the ceiling (HL-FEAT(angle-limit), force_lead_max) is a loop of its own through that stiffness: the
+torque swings between about 1030 and 1340 and the wheel by up to 0.6 deg. The test names that case, bounds it (the request
+never off, the force never wound down) and shows it is the easing's doing: with it cut out the same cases reach the ceiling.
+This car's EPS is nothing like that stiff: see TestForceLimit.
 
 Under comma's rule one kind of case cannot come to rest, and the test says so instead of hiding it: a stiff hand that
 holds the wheel far off the line. There the EPS pulls until the hand is firm (150), the force is wound down, the wheel
@@ -25,15 +26,23 @@ test_commas_rule_cycle_keeps_the_request).
 The review's finding 5 is a test here too: one firm nudge in a curve, then a hand that rests on the wheel. The force
 comes back.
 
-The wheel, the EPS and the hand here are NOT a model of this car: nothing of the kind has been measured in angle mode.
+TestForceLimit is the other half (HL-FEAT(angle-limit)): the ceiling itself, in a curve that needs more force than it
+allows, against an EPS built from the first angle drive (2026-12-26). That EPS builds force at a rate that depends on how
+far the target is ahead, and once it is told to wind down it sheds force for half a second whatever it is told next. The
+old rule, which wound down at the first sample beyond the ceiling, is in there as the negative control: it saws.
+
+The wheel, the EPS and the hand of the spring's loop are NOT a model of this car: it was written before any drive in angle mode.
 They are plain first-order pieces with wide ranges, there to catch a spring that could only work with a soft hand or a
 slow EPS. The numbers that are from this car: full EPS torque (1500) holds about 2 m/s2 of lateral acceleration, and a
 driver overpowers it with roughly 180 units of driver torque (so a unit of driver torque is worth about 8 of the EPS's).
 """
 import itertools
 import math
+import random
 import unittest
 from collections import deque
+
+import numpy as np
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.toyota.values import ToyotaFlags
@@ -146,34 +155,28 @@ class TestSpringLoop(unittest.TestCase):
     loop.run(8., hand_at=push)      # the hand wants the wheel `push` deg off the line and holds
     return loop
 
-  def assertCeilingSawtooth(self, loop: Loop, case):
-    """Not at rest under the torque-like rule: only the EPS torque sawing under its ceiling. The hand is firm throughout
-    (so the target sits at the firm window's edge and the spring is not moving it), the EPS is stiff enough to reach the
-    ceiling inside that window, the request never goes off, every frame with the force wound down is the ceiling rule's,
-    the EPS torque stays within 300 of the ceiling, and the wheel moves less than 0.5 deg."""
+  def assertEasingCycle(self, loop: Loop, case):
+    """Not at rest under the torque-like rule: only the easing under the ceiling, through an EPS stiff enough to come near
+    the ceiling inside the firm window. The request never goes off, the force is never wound down and stays between 60 % of
+    the ceiling and the ceiling, and the wheel moves less than 0.7 deg."""
     _, _, eps_stiffness, _, _, _ = case
     self.assertGreaterEqual(eps_stiffness * A.TRACK_ERROR_FIRM, A.LTA_MAX_MEAS_TORQUE)
-    tail = loop.trace[-int(2. / DT):]
-    frames = loop.last_frames(2.)
-    self.assertTrue(all(out.request for out, _, _ in frames))
-    self.assertGreater(min(abs(t[1]) for t in tail), A.DRIVER_FIRM)
-    wound = [ceiling for out, _, ceiling in frames if out.wind_down == 0]
-    self.assertGreater(len(wound), 5)
-    self.assertTrue(all(wound))
-    eps = [abs(t[2]) for t in tail]
-    self.assertGreaterEqual(max(eps), A.LTA_MAX_MEAS_TORQUE - 1.)
-    self.assertGreater(min(eps), A.LTA_MAX_MEAS_TORQUE - 300.)
+    self.assertTrue(all(out.request and out.wind_down == 100 for out, _, _ in loop.last_frames(2.)))
+    eps = [abs(t[2]) for t in loop.trace[-int(2. / DT):]]
+    self.assertLess(max(eps), A.LTA_MAX_MEAS_TORQUE)
+    self.assertGreater(min(eps), 0.6 * A.LTA_MAX_MEAS_TORQUE)
     wheel_swing, driver_swing = loop.swing(2.)
-    self.assertLess(wheel_swing, 0.5)
-    self.assertLess(driver_swing, 30.)
+    self.assertLess(wheel_swing, 0.7)
+    self.assertLess(driver_swing, 40.)
     self.assertFalse(loop.rule.fallback)
-    # and it is the ceiling rule's doing, not the spring's: the same case with that rule cut out comes to rest
-    eps_over = A.eps_over
-    A.eps_over = lambda samples: False
+    # and it is the easing's doing, not the spring's: without it the force of the same case goes on toward the ceiling
+    force_lead_max = A.force_lead_max
+    A.force_lead_max = lambda samples, ceiling: (A.TRACK_ERROR_MAX, A.TRACK_ERROR_MAX)
     try:
-      self.assertTrue(self.held_push(*case).at_rest())
+      without = self.held_push(*case)
+      self.assertGreater(max(abs(t[2]) for t in without.trace[-int(2. / DT):]), max(max(eps), A.LTA_MAX_MEAS_TORQUE - 100.))
     finally:
-      A.eps_over = eps_over
+      A.force_lead_max = force_lead_max
 
   def assertPullAndFade(self, loop: Loop, case):
     """Not at rest under comma's rule: a stiff hand far off the line, and the force cycling at the firm level. The hand
@@ -192,7 +195,7 @@ class TestSpringLoop(unittest.TestCase):
     self.assertFalse(loop.rule.fallback)
 
   def test_a_held_push_comes_to_rest(self):
-    rest = sawtooth = cycles = 0
+    rest = eased = cycles = 0
     for torque_feel, v, eps_stiffness, eps_delay, hand_stiffness in self.grid():
       for push in (2., 6., -12.):
         case = (torque_feel, v, eps_stiffness, eps_delay, hand_stiffness, push)
@@ -209,8 +212,8 @@ class TestSpringLoop(unittest.TestCase):
           if loop.at_rest():
             rest += 1
           elif torque_feel:
-            self.assertCeilingSawtooth(loop, case)
-            sawtooth += 1
+            self.assertEasingCycle(loop, case)
+            eased += 1
           else:
             self.assertPullAndFade(loop, case)
             self.assertLess(loop.swing(2.)[0], 1.2)  # what the cycle costs in wheel motion: 0.5 to 1.1 deg
@@ -219,9 +222,9 @@ class TestSpringLoop(unittest.TestCase):
           wheel_swing, _ = loop.swing(2.)
           self.assertLess(wheel_swing, REST_WHEEL)
           self.assertAlmostEqual(0., loop.wheel, delta=0.3)
-    # of 270 cases per rule: the torque-like rule rests in all but the two ceiling cases, comma's rule in all but 14
-    self.assertEqual(540, rest + sawtooth + cycles)
-    self.assertLessEqual(sawtooth, 2)
+    # of 270 cases per rule: the torque-like rule rests in all but the eight stiff-EPS cases, comma's rule in all but 14
+    self.assertEqual(540, rest + eased + cycles)
+    self.assertLessEqual(eased, 8)
     self.assertLessEqual(cycles, 14)
 
   def test_commas_rule_cycle_keeps_the_request(self):
@@ -299,6 +302,192 @@ class TestSpringLoop(unittest.TestCase):
         if abs(soft.driver) > A.DRIVER_DEADZONE + 5:
           self.assertGreater(soft.wheel, hard.wheel)
           self.assertLess(abs(soft.driver), abs(hard.driver))
+
+
+# HL-FEAT(angle-limit): the EPS of the first angle drive (2026-12-26, routes 1e8 and 1e9, 62 minutes of steering)
+# units/s of force against deg of target ahead of the wheel: medians of the logged force rate, light hand, above 10 mph
+RATE_LEAD = (0., 0.15, 0.45, 0.8, 1.25, 2.5, 3.5, 4.5, 6.)
+RATE = (-40., 0., 200., 260., 380., 600., 750., 1000., 1250.)
+RATE_DECAY = 0.2           # 1/s: the more force there is, the slower it grows
+RATE_MAX = 2200.           # units/s, the most seen
+WIND_DOWN_RATE = 1650.     # units/s down once wound down (1584 to 1771 in the four wind-downs)
+WIND_DOWN_AFTER = 0.52     # s it goes on after full force is asked for again (0.46 to 0.58)
+# what the road did to the logged force in the roughest seconds of that drive (light hand, above 29 mph): the difference to its
+# own 0.2 s median, one value per 50 Hz sensor sample. Eight stretches of 1.2 s, each around a bump
+ROUGH_ROAD = (
+  -18, 60, 295, 0, 0, -223, 787, -333, -423, 60, -5, 79, -31, 91, -55, -79, 155, 55, -282, 0, 24, 7, -60, -364, 309, -282, 145, -569, 301, -412,
+  -169, 116, 174, 28, 0, 52, -50, -22, -88, 220, -160, 427, 0, -39, -73, 557, -64, -64, 241, -8, 0, 40, 265, -60, 266, -109, 0, 357, 357, 231,
+  -115, 28, -44, -49, 95, 19, 56, 56, -193, -32, 20, 32, 0, -396, -593, 836, -69, -31, 0, 162, -5, 110, 4, 34, 0, -99, -41, -125, 107, -23,
+  31, 12, 69, 54, -40, 4, 0, -36, 0, -119, -45, 138, -26, -26, 34, 118, 206, 26, -174, -158, 0, 0, 107, 77, -51, -134, -93, 69, 0, -65,
+  -62, 163, -18, 23, -35, -50, 0, 43, 43, 79, 55, -69, -161, -57, 0, 7, 40, 9, 68, -169, 23, -20, 50, -23, 0, -23, 18, -31, 13, 0,
+  169, -12, -161, 145, -13, 130, -10, 3, -3, 49, 101, -211, -225, 388, -233, 690, 0, 120, -206, 81, 0, -72, 53, -45, 117, -1, 52, -64, 202, -75,
+  59, -274, 7, -34, -98, 37, 66, -256, 0, 96, 38, -169, 81, 0, 0, 0, -85, -223, 45, -126, -18, 51, 108, 12, -124, -12, 134, -112, -142, 67,
+  58, -169, -113, 280, 87, -147, 36, 1, 0, -144, 369, -36, -19, 0, 231, -27, 19, -2, 77, -80, -4, 3, -54, 642, 2, 167, -146, -17, 11, -22,
+  -88, 589, 0, 156, -70, 0, -81, 55, 235, -24, 159, -42, -216, 387, 21, 149, -15, 384, -20, -19, -34, 19, -289, 81, 458, -56, -239, 63, -9, 0,
+  165, 269, 0, -124, -23, -26, 5, 5, 106, -121, -5, 55, 0, 42, -238, -169, 11, 41, 41, -128, -163, 23, 115, -109, 82, -104, 23, 263, -149, -107,
+  0, 208, 253, -434, -103, 183, -230, -185, 45, 223, 34, 42, -546, -6, 173, -23, 0, -1, 6, 54, -51, -111, 109, 137, -145, 208, -137, -112, 107, 215,
+  174, 4, -63, -15, 0, 353, -11, 26, -245, -17, 388, -222, 0, 124, -82, -184, 35, -53, -219, 37, 0, 80, 36, -9, -75, 239, 239, -433, 0, -98,
+  81, 17, 35, -49, 0, -239, 630, -353, -6, 0, 125, 6, -11, 69, -34, -8, 40, 0, -31, 8, 8, 77, -16, 0, -23, -73, -176, 45, 47, 0,
+  0, 104, -20, 0, 95, -116, -39, -29, 33, 0, -329, 57, 29, -46, -36, 26, 50, -69, 46, -91, 133, -47, 72, -59, -274, 1, 0, -242, 35, 50,
+  87, -248, -157, -199, 116, 153, 0, 31, -13, -47, 51, 9, -56, 0, 59, -100, -233, 1, 306, -212, 333, -316, 191, -148, 35, -9, 0, -38, 231, -140,
+  199, 272, -189, -274, 0, 310, -147, 139, 169, -181, 0, 82, -115, -111, -178, 185, 45, -77, 342, 112, 125, -182, -15, -28, 92, 36, -12, 0, -257, 525,
+)
+
+
+class CurveLoop:
+  """The rules in a curve, no hand: openpilot asks for the wheel angle at which the road pushes back with `need` units, which
+  may be more than the ceiling allows."""
+
+  def __init__(self, CP, VM, ceiling, v, strength, delay, noise, need, seed=1):
+    self.rule = A.AngleSteer(CP, False, ceiling)
+    self.v, self.strength, self.noise = v, strength, noise
+    self.road = A.LTA_MAX_MEAS_TORQUE / (FULL_LAT_ACCEL * math.degrees(VM.get_steer_from_curvature(1. / v ** 2, v, 0.)))
+    self.damping = max(self.road, 20.) * 0.15
+    self.want = need / self.road
+    self.commands = deque([(0., False, 0)] * (int(delay / A.DT_LTA) + 1), maxlen=int(delay / A.DT_LTA) + 1)
+    self.random = random.Random(seed)
+    self.eps = self.wheel = self.rate = self.falling = 0.
+    self.trace: list[float] = []            # the EPS's force, every DT
+    self.sent: list[A.AngleSteerOut] = []
+
+  def run(self, seconds):
+    seen = 0.
+    for i in range(int(seconds / DT)):
+      if i % 10 == 0:                       # a 50 Hz sensor sample and a STEERING_LTA frame
+        road = self.noise[i // 10 % len(self.noise)] if isinstance(self.noise, tuple) else self.random.gauss(0., self.noise)
+        seen = self.eps + road
+        out = self.rule.update(True, self.want * min(i * DT / 3., 1.), round(self.wheel / 0.0573) * 0.0573, self.rate, self.v, 0., seen, False)
+        self.commands.append((out.angle, out.request, out.wind_down))
+        self.sent.append(out)
+      elif i % 5 == 0:
+        self.rule.observe(0., seen)
+      angle, request, wind_down = self.commands[0]
+      ahead = angle - self.wheel
+      if not wind_down:
+        self.falling = WIND_DOWN_AFTER
+      side = math.copysign(1., self.eps)
+      if not request or self.falling > 0.:
+        change = -WIND_DOWN_RATE * side if abs(self.eps) > 10. else 0.
+        self.falling = max(self.falling - DT, 0.)
+      else:
+        built = float(np.interp(abs(ahead), RATE_LEAD, RATE))
+        change = self.strength * built * (math.copysign(1., ahead) if built > 0. else side) - RATE_DECAY * self.eps
+      self.eps += max(-RATE_MAX, min(RATE_MAX, change)) * DT
+      self.rate = (self.eps - self.road * self.wheel) / self.damping
+      self.wheel += self.rate * DT
+      self.trace.append(self.eps)
+    return self
+
+
+def first_sample_winds_down(samples, ceiling=A.LTA_MAX_MEAS_TORQUE) -> bool:
+  """The ceiling rule of the first drive's build, for the negative control: every touch winds down for three frames."""
+  return any(abs(x) > ceiling - 0.5 for x in list(samples)[-6:])
+
+
+class TestForceLimit(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.CP = car_params()
+    cls.VM = VehicleModel(cls.CP)
+
+  def curve(self, ceiling, v, strength, delay, noise, more, seed=1, sign=1.) -> CurveLoop:
+    return CurveLoop(self.CP, self.VM, ceiling, v, strength, delay, noise, sign * more * ceiling, seed).run(12.)
+
+  def test_a_curve_that_needs_more_than_the_limit(self):
+    # 27 mph to interstate speed (slower, a quarter turn of the wheel, the most this mode asks for, holds less than the higher
+    # limits), an EPS from 0.6 to 1.5 times as strong as the logged one, up to 0.2 s slow, a smooth road, twice its noise, and
+    # the roughest seconds of the first drive again and again, curves 15 and 60 % beyond the limit: the force comes up, stays,
+    # and is never wound down
+    shares = []
+    for ceiling in (1500, 1750, 2250):
+      for v, strength, delay, noise, more in itertools.product((12., 16., 31.), (0.6, 1., 1.5), (0.04, 0.12, 0.2), (30., 60., ROUGH_ROAD), (1.15, 1.6)):
+        with self.subTest(ceiling=ceiling, v=v, strength=strength, delay=delay, noise="rough" if noise is ROUGH_ROAD else noise, more=more):
+          loop = self.curve(ceiling, v, strength, delay, noise, more)
+          self.assertTrue(all(out.request and out.wind_down == 100 for out in loop.sent[A.ENGAGE_IDLE_FRAMES:]))
+          self.assertLess(max(loop.trace), ceiling + 20.)
+          steady = loop.trace[int(8. / DT):]
+          # what it has reached it keeps
+          self.assertGreater(min(steady), 0.8 * max(steady))
+          shares.append(sum(steady) / len(steady) / ceiling)
+          if strength >= 1.:
+            self.assertGreater(shares[-1], 0.78)
+    self.assertGreater(sum(shares) / len(shares), 0.85)
+
+  def test_a_bump_in_a_held_curve_costs_nothing(self):
+    # the review of r114, finding 1: a rule that takes a touch for a pothole's because the force was well under the ceiling just
+    # before it, or is just after, brings the half-second drop back at every bump. The negative control is that rule
+    def fast_touch_winds_down(samples, ceiling=A.LTA_MAX_MEAS_TORQUE):
+      samples = list(samples)
+      for i in range(max(len(samples) - 16, 0), len(samples)):
+        if abs(samples[i]) >= ceiling:
+          side = math.copysign(1., samples[i])
+          if any(x * side < ceiling - 400. for x in samples[max(i - 6, 0):i]) or any(x * side < ceiling - 500. for x in samples[i + 1:]):
+            return True
+      return False
+
+    eps_over = A.eps_over
+    drops = {}
+    for name, rule in (("ours", eps_over), ("control", fast_touch_winds_down)):
+      A.eps_over = rule
+      try:
+        drops[name] = 0
+        for v in (12., 16., 31.):
+          loop = CurveLoop(self.CP, self.VM, 1500, v, 1., 0.12, ROUGH_ROAD, 2100.).run(24.)
+          drops[name] += sum(a.wind_down == 100 and b.wind_down == 0 for a, b in zip(loop.sent, loop.sent[1:], strict=False))
+          if name == "ours":
+            self.assertGreater(min(loop.trace[int(8. / DT):]), 1050.)
+      finally:
+        A.eps_over = eps_over
+    self.assertEqual(0, drops["ours"])
+    self.assertGreater(drops["control"], 3)
+
+  def test_it_works_to_both_sides(self):
+    left, right = (self.curve(1500, 16., 1., 0.12, 0., 1.4, sign=sign) for sign in (1., -1.))
+    self.assertGreater(min(left.trace[int(8. / DT):]), 1200.)
+    for a, b in zip(left.trace, right.trace, strict=True):
+      self.assertAlmostEqual(a, -b, delta=1e-6)
+
+  def test_the_first_drives_rule_saws(self):
+    # the negative control, and what happened on 2026-12-26: winding down at the first sample beyond the ceiling, without
+    # the easing. The force falls to under half of the limit again and again and averages well under what the easing holds
+    eps_over, force_lead_max = A.eps_over, A.force_lead_max
+    for v in (16., 31.):
+      eased = self.curve(1500, v, 1., 0.1, 30., 1.4).trace[int(4. / DT):]
+      A.eps_over = first_sample_winds_down
+      A.force_lead_max = lambda samples, ceiling: (A.TRACK_ERROR_MAX, A.TRACK_ERROR_MAX)
+      try:
+        loop = self.curve(1500, v, 1., 0.1, 30., 1.4)
+      finally:
+        A.eps_over, A.force_lead_max = eps_over, force_lead_max
+      sawing = loop.trace[int(4. / DT):]
+      self.assertLess(min(sawing), 750.)
+      self.assertGreater(min(eased), 1200.)
+      self.assertGreater(sum(eased), 1.2 * sum(sawing))
+      self.assertGreater(sum(a.wind_down == 100 and b.wind_down == 0 for a, b in zip(loop.sent, loop.sent[1:], strict=False)), 4)
+
+  def test_a_curve_under_the_limit_is_steered_as_before(self):
+    # two thirds of the limit: the wheel goes where it goes without the easing, all the way through the curve
+    force_lead_max = A.force_lead_max
+    for v, strength in itertools.product((8., 16., 31.), (0.6, 1., 1.5)):
+      with self.subTest(v=v, strength=strength):
+        eased = self.curve(1500, v, strength, 0.12, 0., 0.67)
+        A.force_lead_max = lambda samples, ceiling: (A.TRACK_ERROR_MAX, A.TRACK_ERROR_MAX)
+        try:
+          before = self.curve(1500, v, strength, 0.12, 0., 0.67)
+        finally:
+          A.force_lead_max = force_lead_max
+        self.assertGreater(before.wheel, 0.8 * before.want)
+        self.assertEqual(before.sent, eased.sent)
+
+  def test_a_higher_limit_gives_more(self):
+    for v in (12., 16., 31.):
+      means = []
+      for ceiling in (1500, 1750, 2050):
+        loop = CurveLoop(self.CP, self.VM, ceiling, v, 1., 0.12, 30., 2600.).run(12.)
+        steady = loop.trace[int(8. / DT):]
+        means.append(sum(steady) / len(steady))
+      self.assertGreater(means[1], means[0] + 120.)
+      self.assertGreater(means[2], means[1] + 120.)
 
 
 if __name__ == "__main__":

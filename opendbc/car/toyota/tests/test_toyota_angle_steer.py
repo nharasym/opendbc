@@ -8,6 +8,8 @@
    window and the 93 deg target cap, the fast wheel, the tracking window and its taper, the lateral acceleration limit with
    its speed tolerance, the mirror of the panda's torque windows (firm hand, hard hand, EPS ceiling, observe), the spring,
    the three hand rules, the watchdog on the EPS state, and values that are not numbers.
+   HL-FEAT(angle-limit): the force limit as well, at comma's 1500 and raised (ToyotaAngleSteeringForce, angle_limit.py): its
+   codes and its latch, how the target eases off before it, what winds the force down at it, and what ends a raise.
 3. The car controller (opendbc/car/toyota/carcontroller.py): what goes out on STEERING_LTA and STEERING_LKA, that it shows
    the rules every control frame's torques and the EPS state, and that the switch off leaves a torque car's frames as
    they are.
@@ -21,6 +23,8 @@ import random
 import unittest
 from collections import deque
 
+import numpy as np
+
 from opendbc.can import CANDefine, CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.car_helpers import interfaces
@@ -29,6 +33,7 @@ from opendbc.car.toyota.carcontroller import MAX_USER_TORQUE
 from opendbc.car.toyota.values import CAR, DBC as DBC_BY_CAR, ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
+from opendbc.sunnypilot.car.toyota import angle_limit
 from opendbc.sunnypilot.car.toyota import angle_steer as A
 from opendbc.sunnypilot.car.toyota.brake_hold import plain_torque_rx_set, res_hand_back_supported
 from opendbc.sunnypilot.car.toyota.torque_cap import torque_cap_from_safety_param, torque_cap_supported
@@ -165,6 +170,69 @@ class TestLatch(unittest.TestCase):
     self.assertFalse(plain_torque_rx_set(CP))
     self.assertTrue(res_hand_back_supported(CP))
 
+  # HL-FEAT(angle-limit): the force limit setting
+
+  def test_force_limit_codes(self):
+    self.assertEqual((1500, 2250, 50, 15, 1500), (angle_limit.ANGLE_LIMIT_BASE, angle_limit.ANGLE_LIMIT_MAX, angle_limit.ANGLE_LIMIT_STEP,
+                                                 angle_limit.ANGLE_LIMIT_CODE_MAX, angle_limit.ANGLE_LIMIT_VALIDATED))
+    for code in range(1, 16):
+      value = 1500 + 50 * code
+      for stored in (value, str(value), str(value).encode(), f" {value}\n"):
+        self.assertEqual(code, angle_limit.angle_limit_code(stored), stored)
+    for stored in (1500, "1500", b"1500", None, "", " ", True, False, "abc", "1750.0", 1750., 1525, 1549, 1551, 1499, 0, -1750, "-1750", 2300,
+                   3800, 65536 + 1750, "\u00b9750", b"\xff\xfe", [1750], float("nan")):
+      self.assertEqual(0, angle_limit.angle_limit_code(stored), stored)
+
+  def test_force_limit_latch(self):
+    for stored, limit in (("1500", 1500), ("1550", 1550), ("1750", 1750), ("2050", 2050), ("2250", 2250), ("2300", 1500), ("1760", 1500),
+                          ("", 1500), ("3800", 1500), (None, 1500)):
+      _, CP, CP_SP = build(settings={**ON, "ToyotaAngleSteeringForce": stored})
+      self.assertEqual(limit, angle_limit.latched_angle_limit(CP_SP), stored)
+      _, _, plain = build(settings=ON)
+      self.assertEqual(plain.safetyParam | (((limit - 1500) // 50) << 7), CP_SP.safetyParam, stored)  # those bits and no other
+      self.assertEqual(plain.flags, CP_SP.flags)
+      # only without the torque-like rule: with it a firm push would have to beat the higher force
+      _, _, CP_SP = build(settings={**FEEL, "ToyotaAngleSteeringForce": stored})
+      _, _, plain = build(settings=FEEL)
+      self.assertEqual((1500, plain.safetyParam), (angle_limit.latched_angle_limit(CP_SP), CP_SP.safetyParam), stored)
+      # and only with Angle Steering on, on the car it acts on
+      for name, settings in ((HIGHLANDER, {}), (HIGHLANDER, {"ToyotaAngleSteering": "0"}), ("TOYOTA_RAV4_TSS2", ON), ("TOYOTA_RAV4_TSS2_2023", ON)):
+        _, CP, CP_SP = build(name, {**settings, "ToyotaAngleSteeringForce": stored})
+        _, _, plain = build(name, settings)
+        self.assertEqual((1500, plain.safetyParam, plain.flags), (angle_limit.latched_angle_limit(CP_SP), CP_SP.safetyParam, CP_SP.flags), (name, stored))
+    _, _, CP_SP = build(settings=ON)
+    self.assertEqual(1500, angle_limit.latched_angle_limit(CP_SP))  # nothing stored at all
+    self.assertLess(CP_SP.safetyParam | (15 << 7), 2 ** 15)  # Int16
+
+  def test_force_limit_and_torque_limit_share_their_bits_and_nothing_else(self):
+    both = {"ToyotaSteerTorqueMax": "2100", "ToyotaAngleSteeringForce": "1750"}
+    # steered by torque: the torque limit's, and the angle limit reads as 1500
+    _, CP, CP_SP = build(settings=both)
+    self.assertEqual((2100, 1500), (torque_cap_from_safety_param(CP_SP.safetyParam), angle_limit.latched_angle_limit(CP_SP)))
+    # steered by angle: the angle limit's
+    CarInterface, CP, CP_SP = build(settings={**ON, **both})
+    self.assertEqual(1750, angle_limit.latched_angle_limit(CP_SP))
+    self.assertFalse(torque_cap_supported(CP))
+    # and the car controller takes it for that and not for a torque limit
+    CC = CarInterface(CP, CP_SP).CC
+    self.assertEqual((1500, None, 1750), (CC.torque_cap, CC.torque_cap_ease, CC.angle_steer.max_meas_torque))
+    self.assertIs(CC.params, CC.steer_limits)
+    CarInterface, CP, CP_SP = build(settings=both)
+    CC = CarInterface(CP, CP_SP).CC
+    self.assertEqual((2100, None), (CC.torque_cap, CC.angle_steer))
+    # every code the bits can hold, on an angle drive: 1..15, anything else is 1500
+    _, CP, CP_SP = build(settings=ON)
+    plain = CP_SP.safetyParam
+    for code in range(64):
+      CP_SP.safetyParam = plain | code << 7
+      self.assertEqual(1500 + 50 * code if code <= 15 else 1500, angle_limit.latched_angle_limit(CP_SP), code)
+    # and with Torque-Like Feel latched no code raises it, even one the latch would never have put there (the panda holds the same)
+    _, CP, CP_SP = build(settings=FEEL)
+    plain = CP_SP.safetyParam
+    for code in range(64):
+      CP_SP.safetyParam = plain | code << 7
+      self.assertEqual(1500, angle_limit.latched_angle_limit(CP_SP), code)
+
   def _first_frame(self, name, settings):
     """One CarState update and one car controller frame on this platform."""
     CarInterface, CP, CP_SP = build(name, settings, hybrid=False)
@@ -266,7 +334,11 @@ class TestRules(unittest.TestCase):
     self.assertEqual((75.0, 2, 25), (A.FAST_WHEEL_RATE, A.FAST_WHEEL_FRAMES, A.RELEASE_FRAMES))
     self.assertEqual((2, 10, 25, 3), (A.ENGAGE_IDLE_FRAMES, A.WATCHDOG_FRAMES, A.WATCHDOG_START_FRAMES, A.WATCHDOG_TRIES))
     self.assertEqual((6.0, 3.0, 7.0, 3.5, 50), (A.TRACK_ERROR_MAX, A.TRACK_ERROR_FIRM, A.TRACK_HARD_MAX, A.TRACK_HARD_FIRM, A.TAPER_FRAMES))
-    self.assertEqual((6, 8, 15, 3, 300, 2), (A.PANDA_SAMPLES, A.HOLD_FRAMES, A.SWING_FRAMES, A.EPS_HOLD_FRAMES, A.EPS_SWING_DROP, A.OBSERVATIONS))
+    self.assertEqual((6, 8, 15, 2), (A.PANDA_SAMPLES, A.HOLD_FRAMES, A.SWING_FRAMES, A.OBSERVATIONS))
+    self.assertEqual((6, 0.2, 50), (A.EPS_OVER_OBS, A.EPS_QUIET, A.FORCE_RECENT_FRAMES))
+    self.assertEqual((0, 1, 2, 3), (A.RAISE_NOT_ENDED, A.RAISE_ENDED_FAULT, A.RAISE_ENDED_STANDBY, A.RAISE_ENDED_CONTROLSD))
+    self.assertEqual((0.15, (400., 250., 60., -40.), (6., 2., 0.6, 0.), 6, 10),
+                     (A.SOFT_LOOKAHEAD, A.SOFT_UNDER, A.SOFT_LEAD, A.SOFT_FORCE_OBS, A.SOFT_RISE_OBS))
     self.assertEqual((80, 100, 150, 500, 1500), (A.DRIVER_DEADZONE, A.DRIVER_PRESSED, A.DRIVER_FIRM, A.DRIVER_MAX, A.LTA_MAX_MEAS_TORQUE))
 
   def test_constants(self):
@@ -283,14 +355,20 @@ class TestRules(unittest.TestCase):
     self.assertLess(A.TRACK_HARD_FIRM, 4.)  # toyota.h TOYOTA_SP_LTA_MAX_TRACK_ERROR_FIRM
     self.assertEqual(6, A.PANDA_SAMPLES)    # opendbc/safety MAX_SAMPLE_VALS
     # the mirror of the panda's windows: a driver sample counts for longer than the panda can hold it, a swing for twice
-    # the panda's window, and the EPS hold is shorter than the panda's window on purpose (eps_over)
+    # the panda's window
     self.assertGreaterEqual(A.HOLD_FRAMES, A.PANDA_SAMPLES + 2)
     self.assertGreaterEqual(A.SWING_FRAMES, 2 * A.PANDA_SAMPLES)
     self.assertGreaterEqual(A.SWING_FRAMES, A.HOLD_FRAMES)
-    self.assertTrue(1 <= A.EPS_HOLD_FRAMES < A.PANDA_SAMPLES)
-    # the EPS's own wind-down (about 30 units per frame) stays well inside EPS_SWING_DROP over the short hold
-    self.assertGreater(A.EPS_SWING_DROP, 2 * 30 * A.EPS_HOLD_FRAMES)
-    self.assertLess(A.EPS_SWING_DROP, A.LTA_MAX_MEAS_TORQUE)
+    # an EPS torque that stays at the ceiling is wound down with two of the panda's six samples to spare, so the panda may
+    # be two samples (40 ms) ahead of us
+    self.assertLessEqual(A.EPS_OVER_OBS, (A.PANDA_SAMPLES - 2) * A.OBSERVATIONS - 1)
+    # the easing: the whole tracking window at its start, falling all the way, the windows it reads are there to read
+    self.assertEqual(A.TRACK_ERROR_MAX, A.SOFT_LEAD[0])
+    self.assertEqual(sorted(A.SOFT_UNDER, reverse=True), list(A.SOFT_UNDER))
+    self.assertEqual(sorted(A.SOFT_LEAD, reverse=True), list(A.SOFT_LEAD))
+    self.assertEqual(0., A.SOFT_LEAD[-1])
+    self.assertEqual(len(A.SOFT_UNDER), len(A.SOFT_LEAD))
+    self.assertLessEqual(A.SOFT_FORCE_OBS + A.SOFT_RISE_OBS, A.SWING_FRAMES * A.OBSERVATIONS)
     self.assertEqual(A.LTA_STEP, A.OBSERVATIONS)  # one observation per control frame
     self.assertLess(A.DRIVER_DEADZONE, A.DRIVER_PRESSED)
     self.assertLess(A.DRIVER_PRESSED, A.DRIVER_FIRM)
@@ -691,40 +769,78 @@ class TestRules(unittest.TestCase):
       self.assertFalse(A.hard_hand(self._window(*[value] * A.SWING_FRAMES)), value)
     self.assertFalse(A.hard_hand(deque()))
 
-  def test_eps_over_holds(self):
-    near = A.LTA_MAX_MEAS_TORQUE - A.EPS_SWING_DROP
-    self.assertEqual(1200, near)
-    for value in (A.LTA_MAX_MEAS_TORQUE, -A.LTA_MAX_MEAS_TORQUE, 2500.):
-      side = math.copysign(1., value)
-      # a sample at the ceiling and the torque stays within EPS_SWING_DROP of it on that side: EPS_HOLD_FRAMES
-      for then in (A.LTA_MAX_MEAS_TORQUE - 1, 1400., near):
-        self.assertEqual(A.EPS_HOLD_FRAMES, self._frames_held(A.eps_over, self._window(value), then=side * then), (value, then))
-      # and the torque falls EPS_SWING_DROP or more under the ceiling on that side, or to the other side (a swing in
-      # progress): HOLD_FRAMES
-      for then in (near - 1, 750., 100., 0., -800., -(A.LTA_MAX_MEAS_TORQUE - 1)):
-        self.assertEqual(A.HOLD_FRAMES, self._frames_held(A.eps_over, self._window(value), then=side * then), (value, then))
-    # the drop counts from the frame it happens: three frames near the ceiling, then low, is still HOLD_FRAMES in all
-    self.assertFalse(A.eps_over(self._window(1500., 1400., 1400., 1400.)))
-    self.assertEqual(A.HOLD_FRAMES - 2, self._frames_held(A.eps_over, self._window(1500., 1400., 1400.), then=100.))
-    # and once it has happened it counts until the hold is over, also with the torque back near the ceiling
-    self.assertEqual(A.HOLD_FRAMES - 1, self._frames_held(A.eps_over, self._window(1500., 1100.), then=1450.))
-    # what came before the sample at the ceiling does not: only what follows it
-    self.assertEqual(A.EPS_HOLD_FRAMES, self._frames_held(A.eps_over, self._window(-900., 0., 1500., fill=-900.), then=1400.))
-    # a new sample at the ceiling starts again: the drop before it is not a drop after it
-    window = self._window(1500., 1100., 1500.)
-    self.assertEqual(A.EPS_HOLD_FRAMES, self._frames_held(A.eps_over, window, then=1400.))
-    # under the ceiling: never, whatever follows
-    for value in (A.LTA_MAX_MEAS_TORQUE - 1, -(A.LTA_MAX_MEAS_TORQUE - 1)):
-      self.assertFalse(A.eps_over(self._window(*[value] * A.SWING_FRAMES)), value)
-      self.assertFalse(A.eps_over(self._window(value, 0., 0.)), value)
+  def test_eps_over_a_torque_that_stays_at_the_ceiling(self):
+    top = A.LTA_MAX_MEAS_TORQUE
+    for side in (1., -1.):
+      # EPS_OVER_OBS observations in a row, not one fewer, and only at or beyond the ceiling
+      for n in range(1, 2 * A.EPS_OVER_OBS):
+        obs = [side * 1400.] * 20 + [side * top] * n
+        self.assertEqual(n >= A.EPS_OVER_OBS, A.eps_over(obs), (side, n))
+        self.assertFalse(A.eps_over([side * 1400.] * 20 + [side * (top - 1)] * n), (side, n))
+      # one observation under it starts the count again, and ends a wind-down at once
+      self.assertFalse(A.eps_over([side * top] * 20 + [side * (top - 1)]))
+      self.assertFalse(A.eps_over([side * top] * 20 + [side * (top - 1)] + [side * top] * (A.EPS_OVER_OBS - 1)))
+      self.assertTrue(A.eps_over([side * top] * 20 + [side * (top - 1)] + [side * top] * A.EPS_OVER_OBS))
+      # with fewer observations than that there is nothing to judge yet
+      self.assertFalse(A.eps_over([side * 2500.] * (A.EPS_OVER_OBS - 1)))
+      self.assertTrue(A.eps_over([side * 2500.] * A.EPS_OVER_OBS))
     self.assertFalse(A.eps_over(deque()))
-    # a swing beyond the ceiling on both sides (a pothole): for SWING_FRAMES from the first of the pair, and never for
-    # less than the second sample's own hold
-    for gap in (0, 1, 3, 4, A.SWING_FRAMES - 2):
-      window = self._window(2100., *[1400.] * gap, -2200.)
-      self.assertEqual(max(A.SWING_FRAMES - gap - 1, A.EPS_HOLD_FRAMES), self._frames_held(A.eps_over, window, then=-1400.), gap)
-    self.assertEqual(A.SWING_FRAMES - 1, self._frames_held(A.eps_over, self._window(1500., -1500.)))
-    self.assertEqual(A.EPS_HOLD_FRAMES, self._frames_held(A.eps_over, self._window(2100., 2200.), then=1400.))
+
+  def test_eps_over_the_touches_of_the_first_drive(self):
+    # the four touches of 2026-12-26, one value per 20 ms: the two short ones wind nothing down now
+    short = ((1238., 1238., 1318., 1238., 1369., 1443., 1450., 1530., 1296., 1443., 1214.),
+             (1298., 1414., 1394., 1421., 1463., 1469., 1634., 1476., 1348., 1272.))
+    before = [1000., 1100., 1150., 1200., 1230.]
+    for touch in short:
+      self.assertEqual([100] * (len(before) + len(touch)), self._wind_downs(before + list(touch)))
+    long = (1398., 1476., 1594., 1540., 1533., 1545., 1510., 1501., 1475., 1469.)
+    self.assertEqual([100] * 4 + [0] * 4 + [100] * 2, self._wind_downs(before + list(long))[len(before):])
+
+  def test_eps_over_a_torque_that_was_thrown_there(self):
+    # beyond the ceiling from a torque whose mean over the 160 ms before was under a fifth of it on that side (or on the
+    # other side of zero), or past zero at any time after: HOLD_FRAMES
+    n = A.HOLD_FRAMES * A.OBSERVATIONS
+    for side in (1., -1.):
+      for before, thrown in ((1400., False), (301., False), (300., False), (299., True), (0., True), (-900., True)):
+        obs = [side * before] * 20 + [side * 1500.]
+        self.assertEqual(thrown, A.eps_over(obs), (side, before))
+        held = 0
+        while A.eps_over(obs):
+          obs.append(side * 1400.)
+          held += 1
+        self.assertLessEqual(held, n if thrown else 0, (side, before))
+        self.assertGreaterEqual(held, n - 3 if thrown and before >= 0. else 0, (side, before))
+      # the mean, not the lowest sample: a bump from a half loaded curve is not thrown there, whatever one sample says
+      self.assertFalse(A.eps_over([side * 700.] * 14 + [side * -50., side * 60., side * 1500.]))
+      # and only of those 160 ms
+      self.assertTrue(A.eps_over([side * 1400.] * 4 + [side * 100.] * n + [side * 1500.]))
+      self.assertFalse(A.eps_over([side * 100.] * 4 + [side * 400.] * n + [side * 1500.]))
+      # after the touch
+      for after, swing in ((900., False), (1., False), (0., False), (-1., True), (-1400., True)):
+        self.assertEqual(swing, A.eps_over([side * 1400.] * 20 + [side * 1500.] + [side * after]), (side, after))
+      # a touch that is older than the hold says nothing any more
+      self.assertTrue(A.eps_over([side * 1400.] * 20 + [side * 1500.] + [side * -5.] * (n - 1)))
+      self.assertFalse(A.eps_over([side * 1400.] * 20 + [side * 1500.] + [side * -5.] * n))
+    # a swing beyond the ceiling on both sides: for as long as both are in the window
+    self.assertTrue(A.eps_over([1500.] + [0.] * (A.SWING_FRAMES * A.OBSERVATIONS - 2) + [-1500.]))
+    # nothing before the first sample ever seen: it says nothing about where it came from
+    self.assertFalse(A.eps_over([1500.]))
+
+  def test_eps_over_a_logged_bump(self):
+    # a bump in a loaded curve at 48 mph (a logged drive, hand off): down by 460 and up by 600 in 40 ms, one sample beyond the
+    # ceiling. Nothing is wound down (the review of r114, finding 1: it was, and the EPS would have shed force for half a second)
+    bump = (-1274., -1320., -1408., -944., -1545., -1411., -1314., -1450., -1300., -1290.)
+    self.assertEqual([100] * 15, self._wind_downs([-1000., -1100., -1200., -1250., -1270., *bump]))
+
+  def test_eps_over_at_a_raised_ceiling(self):
+    for ceiling in (1500, 1750, 2050, 2250):
+      self.assertTrue(A.eps_over([float(ceiling)] * 30, ceiling))
+      self.assertFalse(A.eps_over([float(ceiling - 1)] * 30, ceiling))
+      self.assertTrue(A.eps_over([0.2 * ceiling - 1.] * 20 + [float(ceiling)], ceiling))
+      self.assertFalse(A.eps_over([0.2 * ceiling + 1.] * 20 + [float(ceiling)], ceiling))
+      self.assertFalse(A.eps_over([-5.] * 20 + [ceiling - 1.], ceiling))
+      self.assertTrue(A.eps_over([float(ceiling)] + [0.] * 20 + [-float(ceiling)], ceiling))
+      self.assertFalse(A.eps_over([ceiling - 1.] + [0.] * 20 + [1. - ceiling], ceiling))
 
   def _wind_downs(self, eps_torques, torque_feel=True) -> list[int]:
     """TORQUE_WIND_DOWN per frame for this run of EPS torques, steady steering before it."""
@@ -737,33 +853,25 @@ class TestRules(unittest.TestCase):
   def test_eps_torque_shapes(self):
     swing_out = [0] * A.SWING_FRAMES + [100] * 3  # wound down from the first sample until the swing has left the window
     for feel in (False, True):
-      # swings from beyond the ceiling on one side to beyond it on the other within six samples, whatever lies between: a
-      # pothole with small samples, the torque at 1000, a ramp through zero, a sine, the far side at once. No frame with
-      # full force from the first sample at the ceiling on
-      for shape in ((2120., 100., 100., 100., 100., -2232.), (1600., 1000., 1000., 1000., 1000., -2232.),
-                    (2120., 1400., 700., -700., -1400., -2100.), (1600., 1100., 300., -600., -1300., -1700.),
-                    (2120., -800., -800., -800., -800., -2232.), (2120., -2232.), (-1500., 0., 1500.)):
+      # swings that begin at next to nothing: no frame with full force from the first sample at the ceiling on
+      for shape in ((2120., 100., 100., 100., 100., -2232.), (1600., 900., 900., 900., 900., -2232.), (2120., -2232.), (1500., 0., -1500.)):
         with self.subTest(torque_feel=feel, shape=shape):
-          self.assertEqual(swing_out, self._wind_downs(list(shape) + [100.] * (A.SWING_FRAMES + 3 - len(shape)), feel))
-      # a torque that leaves the ceiling 100 per frame and then jumps to the far side: one frame with full force (at 1200,
-      # not yet EPS_SWING_DROP under the ceiling), wound down again from 1100, before the far extreme
-      sent = self._wind_downs([1500., 1400., 1300., 1200., 1100., -1500.] + [100.] * 12, feel)
-      self.assertEqual([0, 0, 0, 100] + [0] * (A.SWING_FRAMES - 4) + [100] * 3, sent)
+          sent = self._wind_downs([100.] * 9 + list(shape) + [100.] * (A.SWING_FRAMES + 3 - len(shape)), feel)
+          self.assertEqual([100] * 9 + swing_out, sent)
+      # and from a torque that was up already: the wind-down begins with the first sample past zero, a frame before the far
+      # extreme here
+      sent = self._wind_downs([1400.] * 5 + [1500., 900., -100., -1500.] + [100.] * 14, feel)
+      self.assertEqual([100] * 7 + [0] * (A.SWING_FRAMES - 2) + [100] * 3, sent)
       # the shape that is NOT covered, and is the accepted refused frame with the panda a sample ahead (the lockstep
-      # test): the torque stays within EPS_SWING_DROP of the ceiling for four samples and then jumps to beyond the
-      # ceiling on the other side. Two frames with full force before the far extreme
-      sent = self._wind_downs([1600., 1300., 1300., 1300., 1300., -2232.] + [100.] * 12, feel)
-      self.assertEqual([0, 0, 0, 100, 100] + [0] * (A.SWING_FRAMES - 5) + [100] * 3, sent)
-      # a torque sawing between 1410 and the ceiling, as in a long curve at the limit: EPS_HOLD_FRAMES per touch, no more
-      saw = [1500., 1470., 1440., 1410., 1440., 1470.] * 5
-      self.assertEqual(([0] * A.EPS_HOLD_FRAMES + [100] * (6 - A.EPS_HOLD_FRAMES)) * 5, self._wind_downs(saw, feel))
-      # one touch that decays 30 per frame, as the EPS's own wind-down does: its hold, and not again
-      decay = [1500. - 30. * i for i in range(14)]
-      self.assertEqual([0] * A.EPS_HOLD_FRAMES + [100] * 11, self._wind_downs(decay, feel))
-      # one touch that decays 100 per frame, faster than the EPS winds down: wound down again once it is EPS_SWING_DROP
-      # under the ceiling, until HOLD_FRAMES after the touch
-      decay = [1500. - 100. * i for i in range(14)]
-      self.assertEqual([0, 0, 0, 100] + [0] * (A.HOLD_FRAMES - 4) + [100] * 6, self._wind_downs(decay, feel))
+      # test): beyond the ceiling on both sides with nothing past zero in between
+      sent = self._wind_downs([1400.] * 5 + [1500., 900., 300., -1500.] + [100.] * 14, feel)
+      self.assertEqual([100] * 8 + [0] * (A.SWING_FRAMES - 3) + [100] * 3, sent)
+      # a torque sawing between 1410 and the ceiling, as in a long curve at the limit: nothing is wound down
+      saw = [1410., 1440., 1470., 1500., 1470., 1440.] * 5
+      self.assertEqual([100] * len(saw), self._wind_downs([1200.] * 4 + saw, feel)[4:])
+      # one touch that decays 35 per frame, as the EPS's own wind-down does, and one that is gone at once: nothing
+      for decay in ([1500. - 35. * i for i in range(14)], [1500., 700.] + [300.] * 12):
+        self.assertEqual([100] * 18, self._wind_downs([1200.] * 4 + decay, feel))
 
   def test_window_helpers(self):
     self.assertFalse(A.swings_over(deque(), 10.))
@@ -847,9 +955,8 @@ class TestRules(unittest.TestCase):
           sent = self._spike(feel, driver=-A.DRIVER_MAX, via_observe=via_observe)
           self.assertEqual([False] * A.SWING_FRAMES + [True] * (20 - A.SWING_FRAMES), [o.request for o in sent])
           self.assertTrue(all(o.wind_down == 0 for o in sent[:A.SWING_FRAMES]))
-          # EPS torque at the ceiling: wound down for EPS_HOLD_FRAMES frames with the torque staying near the ceiling, and
-          # for HOLD_FRAMES when it is EPS_SWING_DROP or more under it right after
-          for quiet_eps, frames in ((-1300., A.EPS_HOLD_FRAMES), (-1100., A.HOLD_FRAMES), (100., A.HOLD_FRAMES)):
+          # EPS torque at the ceiling: nothing on its own, HOLD_FRAMES when it came from next to nothing or swings
+          for quiet_eps, frames in ((-1300., 0), (-310., 0), (-290., A.HOLD_FRAMES), (100., A.HOLD_FRAMES)):
             sent = self._spike(feel, eps=-A.LTA_MAX_MEAS_TORQUE, via_observe=via_observe, quiet_eps=quiet_eps)
             self.assertEqual([(True, 0)] * frames + [(True, 100)] * (20 - frames), [(o.request, o.wind_down) for o in sent])
 
@@ -1080,13 +1187,167 @@ class TestRules(unittest.TestCase):
       out = r.step(driver=200.)
       self.assertEqual((A.TRACK_ERROR_FIRM, True, 100), (round(out.angle, 9), out.request, out.wind_down), i)
 
-  def test_eps_ceiling_wind_down_keeps_the_target(self):
-    # the wind-down for the EPS torque ceiling is not a hand rule: the target stays where it is (the torque must come back)
+  def test_eps_ceiling_wind_down_keeps_the_target_ahead(self):
+    # the wind-down for the EPS torque ceiling is not a hand rule: the target does not go to the wheel, it stays the little
+    # ahead of it that the easing leaves at the ceiling, in the direction openpilot wants, so the torque comes back
+    at_the_ceiling = float(np.interp(0., A.SOFT_UNDER[::-1], A.SOFT_LEAD[::-1]))
+    self.assertTrue(0.1 < at_the_ceiling < 0.5, at_the_ceiling)
     for feel in (False, True):
       r = held_off_the_line(feel, 5.)
-      for i in range(30):
-        out = r.step(eps=A.LTA_MAX_MEAS_TORQUE)
-        self.assertEqual((A.TRACK_ERROR_MAX, True, 0), (out.angle, out.request, out.wind_down), i)
+      r.step(20, eps=1400.)
+      sent = [r.step(eps=float(A.LTA_MAX_MEAS_TORQUE)) for _ in range(30)]
+      self.assertTrue(all(o.request for o in sent))
+      self.assertEqual([100, 100] + [0] * 28, [o.wind_down for o in sent])
+      self.assertAlmostEqual(at_the_ceiling, sent[-1].angle)
+
+  # *** the force limit (HL-FEAT(angle-limit)) ***
+
+  def test_force_lead_max(self):
+    top = float(A.LTA_MAX_MEAS_TORQUE)
+    self.assertEqual((A.TRACK_ERROR_MAX, A.TRACK_ERROR_MAX), A.force_lead_max(deque()))
+    # a steady force: the points of the curve, on the side of the force only
+    for ceiling in (1500., 2050.):
+      for under, lead in ((900., 6.), (400., 6.), (325., 4.), (250., 2.), (60., 0.6), (-40., 0.), (-900., 0.)):
+        right, left = A.force_lead_max([ceiling - under] * 30, ceiling)
+        self.assertAlmostEqual(lead, left, msg=str((ceiling, under)))
+        self.assertEqual(A.TRACK_ERROR_MAX, right)
+        self.assertEqual((left, right), A.force_lead_max([under - ceiling] * 30, ceiling))
+    # a rising force is judged SOFT_LOOKAHEAD ahead: 1000 units/s from 1000 now is 1150, and the force is the mean of the
+    # last 60 ms
+    rising = [1000. - 10. * i for i in range(29, -1, -1)]  # 10 units per observation (10 ms)
+    mean = sum(rising[-6:]) / 6
+    _, left = A.force_lead_max(rising)
+    self.assertAlmostEqual(float(np.interp(top - (mean + 150.), A.SOFT_UNDER[::-1], A.SOFT_LEAD[::-1])), left)
+    self.assertLess(left, A.TRACK_ERROR_MAX)
+    # a falling one is judged as it is: a force on its way down does not give the lead back early
+    falling = [1200. + 10. * i for i in range(29, -1, -1)]
+    self.assertAlmostEqual(float(np.interp(top - 1225., A.SOFT_UNDER[::-1], A.SOFT_LEAD[::-1])), A.force_lead_max(falling)[1])
+    # too few observations for a rise: the force alone
+    self.assertEqual(A.force_lead_max([1300.] * 15), A.force_lead_max([1300.] * 30))
+    # one observation at any height moves the mean by a sixth of it and no more
+    self.assertGreater(A.force_lead_max([1000.] * 29 + [1500.])[1], 3.)
+
+  def test_the_target_eases_off_before_the_ceiling(self):
+    # a wheel that does not follow, openpilot far beyond it on either side: the lead goes from the whole window to what the
+    # force leaves, comes back with the force gone, and never goes to the other side of the wheel
+    for sign in (1., -1.):
+      r = Rig()
+      out = r.step(300, v=5., desired=sign * 20.)
+      self.assertAlmostEqual(sign * A.TRACK_ERROR_MAX, out.angle)
+      out = r.step(100, eps=sign * 1050.)
+      self.assertAlmostEqual(sign * A.TRACK_ERROR_MAX, out.angle)
+      out = r.step(100, eps=sign * 1440.)
+      self.assertAlmostEqual(sign * 0.6, out.angle)
+      self.assertEqual((True, 100), (out.request, out.wind_down))
+      for _ in range(100):
+        out = r.step(eps=sign * 2500.)
+        self.assertGreaterEqual(sign * out.angle, 0.)
+      self.assertAlmostEqual(0., out.angle)
+      # against the force nothing is held back: openpilot changes its mind and the target goes all the way to the other side
+      out = r.step(200, eps=sign * 1440., desired=-sign * 20.)
+      self.assertAlmostEqual(-sign * A.TRACK_ERROR_MAX, out.angle)
+      out = r.step(200, eps=sign * 300., desired=sign * 20.)
+      self.assertAlmostEqual(sign * A.TRACK_ERROR_MAX, out.angle)
+
+  def test_an_ordinary_curve_is_not_eased(self):
+    # the forces of ordinary steering (99 % of the first drive's were under 930): the angle sent is what it was before
+    for v, desired in ((10., 25.), (20., 8.), (31., 4.)):
+      with_limit, without = Rig(), Rig()
+      without.rule.max_meas_torque = 100000
+      for i in range(400):
+        eps = 900. * min(i / 40., 1.) + 50. * math.sin(i)
+        self.assertEqual(without.follow(v=v, desired=desired, eps=eps), with_limit.follow(v=v, desired=desired, eps=eps), i)
+
+  def test_a_raised_ceiling(self):
+    for ceiling in (1500, 1750, 2250):
+      _, CP, _ = build()
+      r = Rig(engaged=False)
+      r.rule = A.AngleSteer(CP, False, ceiling)
+      self.assertEqual(ceiling, r.rule.max_meas_torque)
+      r.step(A.ENGAGE_IDLE_FRAMES)
+      r.step(300, v=5., desired=20.)
+      out = r.step(100, eps=ceiling - 60.)
+      self.assertAlmostEqual(0.6, out.angle)
+      self.assertEqual(100, out.wind_down)
+      self.assertEqual(100, r.step(100, eps=ceiling - 1.).wind_down)
+      self.assertEqual(0, r.step(100, eps=float(ceiling)).wind_down)
+    self.assertEqual(A.LTA_MAX_MEAS_TORQUE, Rig().rule.max_meas_torque)
+
+  def test_an_eps_fault_while_steering_ends_the_raise(self):
+    def steering(ceiling=2000):
+      _, CP, _ = build()
+      r = Rig(engaged=False)
+      r.rule = A.AngleSteer(CP, False, ceiling)
+      r.step(A.ENGAGE_IDLE_FRAMES)
+      self.assertTrue(r.follow(50, v=20., desired=3.).request)
+      return r
+    # any fault that begins while the request is set, or within a second of it, whatever its cause
+    for kw in (dict(), dict(driver=200.), dict(rate=200.)):
+      r = steering()
+      r.follow(5, **kw)
+      self.assertEqual(2000, r.rule.max_meas_torque)
+      r.follow(1, fault=True)
+      self.assertEqual((1500, A.RAISE_ENDED_FAULT), (r.rule.max_meas_torque, r.rule.raise_ended))
+      r.follow(500, fault=False, driver=0., rate=0.)
+      self.assertEqual(1500, r.rule.max_meas_torque)  # for the rest of the drive
+    r = steering()
+    r.follow(49, lat_active=False)
+    r.follow(1, fault=True)
+    self.assertEqual(1500, r.rule.max_meas_torque)
+    # not one that comes when openpilot has not steered for longer than that, nor one that was already there at the start
+    # (the EPS reports fault states while it starts up)
+    r = steering()
+    r.follow(60, lat_active=False)
+    r.follow(5, fault=True)
+    self.assertEqual(2000, r.rule.max_meas_torque)
+    # at 1500 there is nothing to end
+    r = steering(1500)
+    r.follow(1, fault=True)
+    self.assertEqual((1500, A.RAISE_NOT_ENDED), (r.rule.max_meas_torque, r.rule.raise_ended))
+
+  def test_an_eps_that_quits_quietly_from_a_raised_force_ends_the_raise(self):
+    # the review of r114, finding 2: an EPS that goes to standby without a fault when the force gets too high for it. The
+    # watchdog restarts the request; without this rule the same force would come back, and the EPS quit again, for the drive
+    def steering(ceiling, eps):
+      _, CP, _ = build()
+      r = Rig(engaged=False)
+      r.rule = A.AngleSteer(CP, False, ceiling)
+      r.step(A.ENGAGE_IDLE_FRAMES)
+      r.follow(50, v=20., desired=3., eps=eps, eps_state=ACTIVE)
+      return r
+    for eps in (1600., -1600., 1501.):
+      r = steering(2000, eps)
+      sent = [r.follow(eps=200., eps_state=STANDBY) for _ in range(A.WATCHDOG_FRAMES + 1)]
+      self.assertFalse(sent[-1].request)
+      self.assertEqual((1500, A.RAISE_ENDED_STANDBY), (r.rule.max_meas_torque, r.rule.raise_ended), eps)
+      self.assertTrue(r.follow(60, eps_state=ACTIVE).request)  # steering again, at comma's ceiling
+      self.assertEqual(1500, r.rule.max_meas_torque)
+    # also with a hand that goes firm just then, which winds the force down and keeps the watchdog itself quiet, on any frame
+    # around it (the second review of r114)
+    for late in range(12):
+      r = steering(2000, 1900.)
+      for i in range(A.WATCHDOG_FRAMES + 1):
+        out = r.follow(eps=200., eps_state=STANDBY, driver=200. if i >= late else 0.)
+      self.assertEqual((1500, A.RAISE_ENDED_STANDBY), (r.rule.max_meas_torque, r.rule.raise_ended), late)
+      if late < 5:
+        self.assertTrue(out.request)  # the watchdog has no say while the force is wound down
+    # not when the EPS goes on steering under that hand
+    r = steering(2000, 1900.)
+    r.follow(200, driver=200., eps_state=ACTIVE)
+    self.assertEqual(2000, r.rule.max_meas_torque)
+    # not when the force was never above comma's ceiling, nor when that was longer ago than FORCE_RECENT_FRAMES
+    r = steering(2000, 1500.)
+    r.follow(A.WATCHDOG_FRAMES + 1, eps=200., eps_state=STANDBY)
+    self.assertEqual((2000, A.RAISE_NOT_ENDED), (r.rule.max_meas_torque, r.rule.raise_ended))
+    r = steering(2000, 1600.)
+    r.follow(A.FORCE_RECENT_FRAMES, eps=200.)
+    r.follow(A.WATCHDOG_FRAMES + 1, eps_state=STANDBY)
+    self.assertEqual(2000, r.rule.max_meas_torque)
+    # nor on an EPS that has not been active in this run of the request: a slow start is not the force's doing
+    r = steering(2000, 1600.)
+    r.follow(1, lat_active=False, eps_state=STANDBY)
+    r.follow(A.ENGAGE_IDLE_FRAMES + A.WATCHDOG_START_FRAMES + 1, lat_active=True, eps=200.)
+    self.assertEqual(2000, r.rule.max_meas_torque)
 
   def test_fallback_wind_down_sends_the_wheel(self):
     # the fallback's own wind-down (a firm hand after the latch, under the torque-like rule too) is a hand rule's: the
@@ -1144,14 +1405,13 @@ class TestRules(unittest.TestCase):
   def test_eps_torque_ceiling(self):
     r = Rig(torque_feel=True)
     self.assertEqual(100, r.step(20, eps=A.LTA_MAX_MEAS_TORQUE - 1).wind_down)  # just under it, for as long as it likes
-    for eps in (A.LTA_MAX_MEAS_TORQUE, 2500., -A.LTA_MAX_MEAS_TORQUE):
-      # from the first sample at the ceiling, for as long as it stays there
-      for i in range(A.SWING_FRAMES + 2):
-        self.assertEqual((True, 0), tuple(r.step(eps=eps))[1:], (eps, i))
-      # and for EPS_HOLD_FRAMES frames from the last one: full force again on the frame after
-      under = math.copysign(A.LTA_MAX_MEAS_TORQUE - 1, eps)
-      sent = [r.step(eps=under).wind_down for _ in range(A.EPS_HOLD_FRAMES + 1)]
-      self.assertEqual([0] * (A.EPS_HOLD_FRAMES - 1) + [100, 100], sent, eps)
+    for eps in (float(A.LTA_MAX_MEAS_TORQUE), 1700., 1500.):
+      # the third frame in a row at the ceiling (60 ms), and then for as long as it stays there
+      sent = [r.step(eps=eps) for _ in range(20)]
+      self.assertTrue(all(o.request for o in sent))
+      self.assertEqual([100, 100] + [0] * 18, [o.wind_down for o in sent], eps)
+      # full force again on the first frame under it
+      self.assertEqual(100, r.step(eps=A.LTA_MAX_MEAS_TORQUE - 1.).wind_down)
 
   # *** the spring ***
 
@@ -1554,12 +1814,12 @@ class TestRules(unittest.TestCase):
     for feel in (False, True):
       r = self._steering(torque_feel=feel)
       for i in range(300):
-        out = r.follow(eps=A.LTA_MAX_MEAS_TORQUE, eps_state=STANDBY)
+        out = r.follow(eps=A.LTA_MAX_MEAS_TORQUE, eps_state=STANDBY)  # from 0: thrown there, wound down from the first frame
         self.assertEqual((True, 0), (out.request, out.wind_down), i)
     # with the force back the count starts from nothing: WATCHDOG_FRAMES full-force frames in standby
     self.assertEqual(0, r.rule.standby_frames)
-    sent = [r.follow(eps=A.LTA_MAX_MEAS_TORQUE - 1) for _ in range(A.EPS_HOLD_FRAMES - 1 + A.WATCHDOG_FRAMES + 1)]
-    self.assertEqual([0] * (A.EPS_HOLD_FRAMES - 1) + [100] * A.WATCHDOG_FRAMES + [0], [o.wind_down for o in sent])
+    sent = [r.follow(eps=A.LTA_MAX_MEAS_TORQUE - 1) for _ in range(A.WATCHDOG_FRAMES + 1)]
+    self.assertEqual([100] * A.WATCHDOG_FRAMES + [0], [o.wind_down for o in sent])
     self.assertEqual([True] * (len(sent) - 1) + [False], [o.request for o in sent])
 
   def test_watchdog_a_wound_down_frame_clears_the_count(self):
@@ -1577,17 +1837,21 @@ class TestRules(unittest.TestCase):
     self.assertEqual([True] * (len(sent) - 1) + [False], [o.request for o in sent])
 
   def test_watchdog_a_torque_sawing_at_the_ceiling_never_collects_a_count(self):
-    # a long curve at the torque ceiling: three frames wound down, three with full force, again and again. Whatever this
+    # a torque that keeps running into the ceiling and out of it: two frames wound down, five with full force, again and
+    # again (the easing is there so that this does not happen; it must not cost the request if it does). Whatever this
     # EPS reports around its wind-downs (here: standby throughout, the worst it could do), the full-force frames in
     # standby never add up across the wound-down ones, and the request stays. (When wound-down frames did not clear the
     # count, this lost the request for 0.5 s after 0.36 s of such a curve, and again and again.)
-    saw = (1500., 1470., 1440., 1410., 1440., 1470.)
+    saw = (1440., 1470., 1500., 1520., 1530., 1510., 1470.)
     for feel in (False, True):
       r = self._steering(torque_feel=feel)
+      r.follow(20, eps=1300.)
+      sent = []
       for i in range(1200):
-        out = r.follow(eps=saw[i % 6], eps_state=STANDBY)
-        self.assertTrue(out.request, i)
-        self.assertLessEqual(r.rule.standby_frames, 6 - A.EPS_HOLD_FRAMES)
+        sent.append(r.follow(eps=saw[i % 7], eps_state=STANDBY))
+        self.assertTrue(sent[-1].request, i)
+        self.assertLessEqual(r.rule.standby_frames, 5)
+      self.assertEqual([100, 100, 100, 100, 0, 0, 100] * 100, [o.wind_down for o in sent[:700]])
 
   def test_watchdog_not_on_fault_states(self):
     # anything that is neither active nor standby (the EPS's fault and start-up states) is the fault handling's business
@@ -1750,6 +2014,7 @@ class Car:
     self.eps_raw = 0
     self.v = 20.
     self.lta_state = ACTIVE  # EPS_STATUS.LTA_STATE (a test sets another); LKA_STATE stays at standby
+    self.CC_SP = structs.CarControlSP()
     for _ in range(4):  # the first frames only fill the parser
       self.step(lat_active=False)
     self.frame = 0
@@ -1769,7 +2034,7 @@ class Car:
     CC.latActive = lat_active
     CC.actuators.steeringAngleDeg = float(desired)
     CC.actuators.torque = float(torque)
-    out, msgs = self.CI.apply(CC.as_reader(), structs.CarControlSP(), self.t)
+    out, msgs = self.CI.apply(CC.as_reader(), self.CC_SP, self.t)
     self.frame = getattr(self, "frame", 0) + 1
     lka = [(bool(d[0] & 1), int.from_bytes(d[1:3], "big", signed=True)) for a, d, _ in msgs if a == STEERING_LKA]
     lta = [(bool(d[0] & 1), bool(d[3] & 2), int.from_bytes(d[1:3], "big", signed=True) * ANGLE_UNIT, d[5], d[3] >> 4 & 3)
@@ -1904,6 +2169,55 @@ class TestCarController(unittest.TestCase):
       self.assertEqual(A.WATCHDOG_TRIES * A.RELEASE_FRAMES, sum(not on for on in sent))
       self.assertTrue(all(sent[A.WATCHDOG_TRIES * (A.WATCHDOG_START_FRAMES + A.RELEASE_FRAMES):]))
       self.assertTrue(car.CI.CC.angle_steer.watchdog_off)
+
+  def test_force_limit_on_the_wire(self):
+    # HL-FEAT(angle-limit): the ceiling the drive was latched to is the one the frames follow: full force under it, wound
+    # down when the EPS torque stays beyond it, and the target ahead of a wheel that does not follow by what it leaves
+    for settings, ceiling in ((ON, 1500), ({**ON, "ToyotaAngleSteeringForce": "1750"}, 1750), ({**ON, "ToyotaAngleSteeringForce": "2250"}, 2250),
+                              ({**FEEL, "ToyotaAngleSteeringForce": "2250"}, 1500)):
+      with self.subTest(settings=settings):
+        car = Car(settings)
+        car.v = 8.
+        car.lta_frames(100, desired=20.)
+        for eps in range(0, ceiling - 100, 40):  # it comes up as an EPS brings it up
+          car.eps_raw = round(eps / 0.73)
+          car.lta_frames(2, desired=20.)
+        car.eps_raw = math.floor((ceiling - 60) / 0.73)
+        sent = car.lta_frames(60, desired=20.)
+        self.assertTrue(all(f[0] and f[3] == 100 for f in sent))
+        self.assertAlmostEqual(0.6, sent[-1][2], delta=ANGLE_UNIT)
+        car.eps_raw = math.ceil((ceiling + 5) / 0.73)
+        sent = car.lta_frames(20, desired=20.)
+        self.assertTrue(all(f[0] for f in sent))
+        self.assertEqual([0] * 15, [f[3] for f in sent[-15:]])
+
+  def test_the_end_of_a_raise_reaches_car_state(self):
+    # HL-FEAT(angle-limit): carStateSP.angleLimitEnded, which controlsd stores the setting back to 1500 on
+    car = Car({**ON, "ToyotaAngleSteeringForce": "2000"})
+    car.eps_raw = round(1700 / 0.73)
+    car.lta_frames(40)
+    _, ret_sp = car.CI.update([])
+    self.assertEqual(A.RAISE_NOT_ENDED, ret_sp.angleLimitEnded)
+    car.lta_state = STANDBY
+    car.lta_frames(A.WATCHDOG_FRAMES + 3)
+    _, ret_sp = car.CI.update([])
+    self.assertEqual(A.RAISE_ENDED_STANDBY, ret_sp.angleLimitEnded)
+    self.assertEqual(1500, car.CI.CC.angle_steer.max_meas_torque)
+
+  def test_controlsd_ends_a_raise(self):
+    # HL-FEAT(angle-limit): controlsd's ended states lower the ceiling for the rest of the drive, whatever it says later
+    State = structs.CarControlSP.TorqueCapState
+    for state in State:
+      car = Car({**ON, "ToyotaAngleSteeringForce": "2000"})
+      car.lta_frames(10)
+      self.assertEqual(2000, car.CI.CC.angle_steer.max_meas_torque)
+      car.CC_SP.torqueCap.state = state
+      car.lta_frames(2)
+      ended = state in (State.endedFault, State.endedStandby, State.endedCollapse)
+      self.assertEqual(1500 if ended else 2000, car.CI.CC.angle_steer.max_meas_torque, state)
+      car.CC_SP.torqueCap.state = State.raised
+      car.lta_frames(2)
+      self.assertEqual(1500 if ended else 2000, car.CI.CC.angle_steer.max_meas_torque, state)
 
   def test_switch_off_does_not_read_the_eps_lta_state(self):
     # the torque car (switch off) does not read EPS_STATUS.LTA_STATE: the value stays where it started

@@ -14,7 +14,8 @@ and add what the mode changes:
 the limit, so a steady push and also one sample on each side of zero.
 The brake-hold suite runs once more under the mode: the RES hand-back has its RX set here too. The config tests show where
 each bit is inert: without the LTA bit, with SecOC, alt brake, a DSU-less car or the gas interceptor, and the torque-like
-bit without the mode's own.
+bit without the mode's own. HL-FEAT(angle-limit): the suite runs again at two raised EPS torque limits, and the config tests
+decode every code of that limit in every steering mode.
 """
 import itertools
 import unittest
@@ -22,6 +23,7 @@ import unittest
 import numpy as np
 
 import opendbc.safety.tests.test_toyota as toyota_tests
+from opendbc.car import structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.structs import CarParams
@@ -30,8 +32,8 @@ from opendbc.car.toyota.values import ToyotaSafetyFlags
 from opendbc.car.vehicle_model import VehicleModel, calc_slip_factor
 from opendbc.safety.tests.common import CANPackerSafety, MAX_SAMPLE_VALS
 from opendbc.safety.tests.libsafety import libsafety_py
-from opendbc.sunnypilot.car.toyota import angle_steer
-from opendbc.sunnypilot.car.toyota.values import ToyotaSafetyFlagsSP
+from opendbc.sunnypilot.car.toyota import angle_limit, angle_steer
+from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 HIGHLANDER = "TOYOTA_HIGHLANDER_TSS2"
 ANGLE = ToyotaSafetyFlagsSP.ANGLE_STEERING
@@ -120,7 +122,7 @@ class TestToyotaAngleSteer(toyota_tests.TestToyotaSafetyAngle):
     self.assertEqual(angle_steer.DRIVER_FIRM, self.MAX_LTA_DRIVER_TORQUE)
     self.assertEqual(angle_steer.DRIVER_MAX, MAX_USER_TORQUE)
     self.assertEqual(carcontroller.MAX_USER_TORQUE, MAX_USER_TORQUE)
-    self.assertEqual(angle_steer.LTA_MAX_MEAS_TORQUE, self.MAX_MEAS_TORQUE)
+    self.assertEqual(angle_steer.LTA_MAX_MEAS_TORQUE, toyota_tests.TestToyotaSafetyAngle.MAX_MEAS_TORQUE)  # comma's
     # the most openpilot asks for is inside what the panda lets a request have, and its speed tolerance inside the panda's
     self.assertLess(int(angle_steer.TARGET_ANGLE_MAX * self.DEG_TO_CAN + 0.5), MAX_ANGLE)
     self.assertLess(angle_steer.SPEED_TOLERANCE, 1.)
@@ -398,6 +400,23 @@ class TestToyotaAngleSteerTorqueFeel(TestToyotaAngleSteer):
   TORQUE_FEEL = True
 
 
+# HL-FEAT(angle-limit): the EPS torque limit raised by the ToyotaAngleSteeringForce setting, a code in bits 7-12. The whole
+# suite again: every rule but that limit is as at 1500
+class TestToyotaAngleLimit1750(TestToyotaAngleSteer):
+  SAFETY_PARAM_SP = ANGLE | 5 << 7
+  MAX_MEAS_TORQUE = 1750
+
+
+class TestToyotaAngleLimit2250(TestToyotaAngleSteer):
+  SAFETY_PARAM_SP = ANGLE | 15 << 7
+  MAX_MEAS_TORQUE = 2250
+
+
+class TestToyotaAngleLimitNotUnderTorqueFeel(TestToyotaAngleSteer):
+  SAFETY_PARAM_SP = ANGLE | FEEL | 15 << 7
+  TORQUE_FEEL = True
+
+
 class TestToyotaAngleSteerBrakeHold(toyota_tests.ToyotaBrakeHoldTestBase, TestToyotaAngleSteer):
   """The RES hand-back under this mode: the whole brake-hold rule suite, with the LTA RX set that carries 0x361."""
   SAFETY_PARAM_SP = ANGLE | FEEL | BRAKE_HOLD | BRAKE_HOLD_RES
@@ -459,6 +478,42 @@ class TestToyotaAngleSteerConfigs(unittest.TestCase):
     self.assertEqual((False, False, False, False), self._setup(73 | LTA, ANGLE | FEEL | hold | ToyotaSafetyFlagsSP.GAS_INTERCEPTOR))
     # stock longitudinal: the mode is about steering and stays; the brake hold needs openpilot longitudinal
     self.assertEqual((True, True, False, False), self._setup(73 | LTA | ToyotaSafetyFlags.STOCK_LONGITUDINAL, ANGLE | FEEL | hold))
+
+  def test_eps_torque_limit_of_every_code(self):
+    # HL-FEAT(angle-limit): all 64 codes in every steering mode: raised for codes 1-15 in this mode under comma's hand rule,
+    # comma's 1500 everywhere else, the same in both redundant copies and as openpilot decodes it. And in no angle mode do
+    # these bits raise the LKA torque limit they stand for on a torque-steered car
+    safety = libsafety_py.libsafety
+    packer = CANPackerSafety("toyota_nodsu_pt_generated")
+    hold = BRAKE_HOLD | BRAKE_HOLD_RES
+    modes = ((73 | LTA, ANGLE, True), (73 | LTA, ANGLE | hold, True), (73 | LTA, ANGLE | FEEL, False), (73 | LTA, FEEL, False), (73 | LTA, 0, False),
+             (73 | LTA | ToyotaSafetyFlags.SECOC, ANGLE, False), (73 | LTA | ToyotaSafetyFlags.ALT_BRAKE, ANGLE, False),
+             (73 | LTA, ANGLE | ToyotaSafetyFlagsSP.UNSUPPORTED_DSU, False), (73 | LTA, ANGLE | ToyotaSafetyFlagsSP.GAS_INTERCEPTOR, False),
+             (73, ANGLE, False), (73, 0, False))
+    for param, param_sp, raises in modes:
+      for code in range(64):
+        limit = 1500 + 50 * code if raises and code <= 15 else 1500
+        safety.init_tests()
+        safety.set_current_safety_param_sp(param_sp | code << 7)
+        safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
+        safety.set_current_safety_param_sp(0)
+        for copy in (safety.safety_a.setup, safety.safety_b.setup):
+          self.assertEqual(limit, copy.toyota_lta_max_meas_torque, (param, param_sp, code))
+          self.assertEqual(1500 + 50 * code if not param & LTA and code <= 46 else 1500, copy.toyota_steer_max, (param, param_sp, code))
+        if raises:
+          flags = ToyotaFlagsSP.ANGLE_STEERING
+          self.assertEqual(limit, angle_limit.latched_angle_limit(structs.CarParamsSP(flags=int(flags), safetyParam=param_sp | code << 7)))
+          for torque, ok in ((limit, True), (limit + 1, True), (limit + 2, False), (-limit - 2, False)):  # the panda pads the scaled torque by 1
+            safety.set_controls_allowed(True)
+            safety.set_torque_meas(torque - 1 if torque > 0 else torque + 1, torque - 1 if torque > 0 else torque + 1)
+            values = {"STEER_REQUEST": 1, "STEER_REQUEST_2": 1, "STEER_ANGLE_CMD": 0., "TORQUE_WIND_DOWN": 100}
+            self.assertEqual(ok, bool(safety.safety_tx_hook(packer.make_can_msg_safety("STEERING_LTA", 0, values))), (code, torque))
+    # a re-init never keeps the last drive's
+    for code, limit in ((15, 2250), (0, 1500), (5, 1750), (16, 1500), (15, 2250), (1, 1550)):
+      safety.set_current_safety_param_sp(ANGLE | code << 7)
+      safety.set_safety_hooks(CarParams.SafetyModel.toyota, 73 | LTA)
+      self.assertEqual(limit, safety.safety_a.setup.toyota_lta_max_meas_torque)
+    safety.init_tests()
 
   def test_inert_bits_keep_commas_rules(self):
     # an angle step the vehicle model allows and comma's table does not (9 units, 0.52 deg, in a frame at 20 m/s: the
