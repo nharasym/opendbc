@@ -358,7 +358,7 @@ typedef struct {
   int gas_interceptor_prev;
 
   // Toyota MADS LDA/LKAS button decode, see modes/toyota.h
-  uint8_t toyota_last_lkas_status;  // last LKAS_HUD.LKAS_STATUS, 0xFF until the first sample after init
+  uint8_t toyota_lkas_hud_look;     // HL-FIX(lkas-button): the look of the camera's last LKAS_HUD: unsynced until the first sample, off, or on
   bool toyota_lda_button_pulse;     // true while the current MADS_BUTTON_PRESSED pulse was set by the LDA decode
 
   // HL-FEAT(brake-hold): Toyota standstill-hold hand-back, see modes/toyota.h

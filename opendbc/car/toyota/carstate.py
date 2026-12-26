@@ -19,15 +19,20 @@ SteerControlType = structs.CarParams.SteerControlType
 #     if using the other control command, goes directly to 3 after 1.5 seconds
 # - initializing: LTA can report 0 as long as STEER_TORQUE_SENSOR->STEER_ANGLE_INITIALIZING is 1,
 #     and is a catch-all for LKA
-# LDA/LKAS button (wired to the camera, reported on LKAS_HUD bus 2). Measured on the 2023 Highlander
-# (routes 000000ec/ed/f0/e2, 2026-10-03..05): the camera's own LKAS_STATUS toggles 0 <-> nonzero on
-# EVERY physical press; LDA_ON_MESSAGE (the cluster's 6 s "LKA ON" pulse) rises ONLY on the camera's
-# on-edge (20/20) and never on its off-edge (0/19). The camera also goes 1 -> 2 ("active") by itself
-# ~2.6 s after an on-press at speed and self-cancels 2 -> 0 ~2.0 s later, with no press involved.
-# A boot-time 0 -> 1 (camera becoming ready with LTA remembered on) carries no pulse.
-# The earlier detector keyed on LDA_ON_MESSAGE changes, which silently dropped every off-press made
-# more than 6 s after the on-press and counted self-cancels inside the window as presses.
-LKAS_STATUS_ACTIVE = 2
+# HL-FIX(lkas-button): the LDA/LKAS button is wired to the camera, which reports it on LKAS_HUD (bus 2). Every physical
+# press switches the camera's own lane tracing on or off, and the frame it sends at once shows which (2023 Highlander,
+# every logged drive from 2026-07 to 2026-12, 229,442 frames):
+# - off is one look only: LKAS_STATUS 0 with no lane lines (LEFT_LINE 0, RIGHT_LINE 0). All 489 switch-offs end in it,
+#   from standby (1), from the camera's own active state (2) and from its fault looks.
+# - on is everything else: standby (1), active (2), a departure warning (3), and the looks that keep the lane lines
+#   with LKAS_STATUS 0. Those are the camera's fault state after it gave up steering (LDA_UNAVAILABLE, about 2 s after
+#   it went active with cruise engaged, kept until the next press), a malfunction, and a blip of a few tenths of a
+#   second inside its active state. None of them is a press, and the press that ends the fault state only clears it.
+# - all 518 switch-ons leave the off look for LKAS_STATUS 1 or 2 with LDA_ON_MESSAGE (the cluster's 6 s "LKA ON" pulse)
+#   set in that frame. A camera that becomes ready with lane tracing remembered on has no pulse.
+# So a press is: the off look -> LKAS_STATUS nonzero with the pulse (on), or any other look -> the off look (off).
+# The rule before this one read LKAS_STATUS edges alone: it missed the press out of the fault state and the press out
+# of the active state, and counted a blip that returned while the pulse was still set.
 
 TEMP_STEER_FAULTS = (0, 9, 11, 21, 25)
 # - lka/lta msg drop out: 3 (recoverable)
@@ -62,7 +67,8 @@ class CarState(CarStateBase, CarStateExt):
     # and the EPS's own word on whether it is steering by STEERING_LTA (EPS_STATUS.LTA_STATE: 5 active, 1 standby)
     self.eps_lta_state = 0
 
-    self.lkas_status: int | None = None  # None = no camera sample yet (the first one is a baseline, never a press)
+    # HL-FIX(lkas-button): was the camera's last LKAS_HUD its off look; None = no sample yet (the first is a baseline)
+    self.lkas_hud_off: bool | None = None
     self.distance_button = 0
 
     self.pcm_follow_distance = 0
@@ -210,20 +216,20 @@ class CarState(CarStateBase, CarStateExt):
     buttonEvents = []
     prev_distance_button = self.distance_button
     if self.CP.flags & ToyotaFlags.TSS2:
-      # lkas button is wired to the camera: a press is an edge of the camera's own LKAS_STATUS
-      # between 0 and nonzero (see the note at the top). The on-edge must carry the LDA_ON_MESSAGE
-      # pulse (a boot-time 0 -> 1 does not); the off-edge must come from standby (1 -> 0), because
-      # 2 -> 0 is the camera canceling its own active state. The panda applies the identical rule
-      # (toyota.h) -- the two layers must stay in lockstep or the permission layers desync.
-      prev_lkas_status = self.lkas_status
-      self.lkas_status = int(cp_cam.vl["LKAS_HUD"]["LKAS_STATUS"])
-      lda_on_message = int(cp_cam.vl["LKAS_HUD"]["LDA_ON_MESSAGE"])
+      # HL-FIX(lkas-button): the lkas button is wired to the camera. A press switches the camera's lane tracing on or
+      # off, read from its off look (see the note at the top): the off look -> LKAS_STATUS nonzero with the
+      # LDA_ON_MESSAGE pulse is the on-press, any other look -> the off look is the off-press. The panda applies the
+      # identical rule (toyota.h): the two must stay in lockstep or the permission layers desync.
+      lkas_hud = cp_cam.vl["LKAS_HUD"]
+      lkas_status = int(lkas_hud["LKAS_STATUS"])
+      prev_lkas_hud_off = self.lkas_hud_off
+      self.lkas_hud_off = lkas_status == 0 and int(lkas_hud["LEFT_LINE"]) == 0 and int(lkas_hud["RIGHT_LINE"]) == 0
       pressed = False
-      if prev_lkas_status is not None and self.lkas_status != prev_lkas_status:
-        if prev_lkas_status == 0:                      # on-edge (the new value is nonzero)
-          pressed = lda_on_message != 0
-        elif self.lkas_status == 0:                    # off-edge, unless from the camera's own active state
-          pressed = prev_lkas_status != LKAS_STATUS_ACTIVE
+      if prev_lkas_hud_off is not None:
+        if prev_lkas_hud_off:                          # on-press: out of the off look, with the pulse
+          pressed = lkas_status != 0 and int(lkas_hud["LDA_ON_MESSAGE"]) != 0
+        else:                                          # off-press: into the off look
+          pressed = self.lkas_hud_off
       if pressed:
         buttonEvents.extend(create_button_events(1, 0, {1: ButtonType.lkas}) +
                             create_button_events(0, 1, {1: ButtonType.lkas}))
