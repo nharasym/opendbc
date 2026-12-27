@@ -75,23 +75,6 @@
 #define TOYOTA_BRAKE_HOLD_RES_ADDR_CHECK                                                                                                   \
   {.msg = {{0x361, 0, 8, 15U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_lag_check = true}, { 0 }, { 0 }}},  \
 
-// HL-FEAT(low-set-speed): the comma's number on the dash (opendbc/sunnypilot/car/toyota/low_set_speed.py, THE DASH
-// NUMBER). 0x399 (PCM_CRUISE_SM) is the PCM's own frame on bus 0, every 1.02-1.03 s and on every change, no checksum or
-// counter: byte0 bit4 MAIN_ON, byte1 the cruise state, the distance lines and the ACC fault bit, byte3 UI_SET_SPEED, the
-// number the cluster shows. Checked only with the dash switch on, and exempt from liveness: a missing 0x399 only means no
-// number of the comma's, it must never end or block engagement.
-#define TOYOTA_DASH_SPEED_ADDR_CHECK                                                                                                       \
-  {.msg = {{0x399, 0, 8, 1U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true, .ignore_lag_check = true}, { 0 }, { 0 }}},  \
-
-// The comma may send back the frame the car last sent with only byte3 changed, to a number from 1 up to the car's own: a
-// lower number than the car's own, never a higher one, and every other bit (main on, the state, the fault bit) as the car
-// last said. A frame of the car's that says anything new (armed after a brake or cancel) takes over at once, as nothing
-// built on the frame before matches it. At most TOYOTA_DASH_SENDS_PER_FRAME sends per received frame (1.5 s at the
-// comma's 20 Hz), and only a 0x399 frame of the car's refills them: once the car's frames stop, the comma has those few
-// left and no more. The kept frame is not aged; the count is the bound
-#define TOYOTA_DASH_SPEED_BYTE 3
-#define TOYOTA_DASH_SENDS_PER_FRAME 30U
-
 // HL-FIX(lkas-button) MADS LDA/LKAS button decode, state in SafetyState (safety.toyota_*): toyota_lkas_hud_look is the look of the
 // camera's last LKAS_HUD, its off look or any other (on). Unsynced (the zero value, also after (re)init) makes the
 // first sample only a baseline that can never count
@@ -280,13 +263,6 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
     // HL-FEAT(brake-hold): 0x361 byte0 bit5 is RES; any brake press, however short, cancels a pending hold exit
     if (safety_setup.toyota_brake_hold_res && msg_matches(msg, 0x361U, 0U)) {
       toyota_brake_hold_res_sample(GET_BIT(msg, 5U));
-    }
-    // HL-FEAT(low-set-speed): keep the car's latest 0x399 frame, the only one the comma may send back (with a lower number)
-    if (safety_setup.toyota_dash_speed && msg_matches(msg, 0x399U, 0U)) {
-      for (int i = 0; i < 8; i++) {
-        safety.toyota_dash_frame[i] = msg->data[i];
-      }
-      safety.toyota_dash_sends_left = TOYOTA_DASH_SENDS_PER_FRAME;
     }
     if (safety.brake_pressed) {
       safety.toyota_hold_exit_pending = 0U;
@@ -543,27 +519,6 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // HL-FEAT(low-set-speed): 0x399 on bus 0 is the car's own cruise display frame. Allowed only as the car's latest frame
-  // with byte3 (the number shown) from 1 up to the car's own and every other byte copied, with controls allowed, the
-  // cruise engaged and sends left for that frame. Sends are left only with toyota_dash_speed set (the RX store) and only
-  // after a frame of the car's since the last init, and only that setup has 0x399 in its TX list
-  if (msg_matches(msg, 0x399U, 0U)) {
-    const uint8_t shown = msg->data[TOYOTA_DASH_SPEED_BYTE];
-    bool dash_speed_ok = (safety.toyota_dash_sends_left > 0U) && safety.controls_allowed && safety.cruise_engaged_prev &&
-                         (shown >= 1U) && (shown <= safety.toyota_dash_frame[TOYOTA_DASH_SPEED_BYTE]);
-    for (int i = 0; i < 8; i++) {
-      if (i != TOYOTA_DASH_SPEED_BYTE) {
-        dash_speed_ok = dash_speed_ok && (msg->data[i] == safety.toyota_dash_frame[i]);
-      }
-    }
-    if (dash_speed_ok) {
-      safety.toyota_dash_sends_left -= 1U;
-    }
-    if (!dash_speed_ok) {
-      tx = false;
-    }
-  }
-
   // UDS: Only tester present ("\x0F\x02\x3E\x00\x00\x00\x00\x00") allowed on diagnostics address
   if (msg->addr == 0x750U) {
     // this address is sub-addressed. only allow tester present to radar (0xF)
@@ -616,13 +571,6 @@ static safety_config toyota_init(uint16_t param) {
     {0x750, 0, 8, .check_relay = false},  // blind spot monitor diagnostics
   };
 
-  // HL-FEAT(low-set-speed): openpilot longitudinal plus the car's own cruise display frame. The PCM sends 0x399 on bus 0
-  // itself, so no relay check (a relay check would read the car's own frames as a malfunction)
-  static const CanMsg TOYOTA_LONG_DASH_SPEED_TX_MSGS[] = {
-    TOYOTA_COMMON_LONG_TX_MSGS
-    {0x399, 0, 8, .check_relay = false},
-  };
-
   // safety param flags
   // first byte is for EPS factor, second is for flags
   const uint32_t TOYOTA_PARAM_OFFSET = 8U;
@@ -637,8 +585,6 @@ static safety_config toyota_init(uint16_t param) {
   // HL-FEAT(brake-hold): CarParamsSP.safetyParam is Int16 on the Python side, so 0x4000 is the highest usable bit
   const uint16_t TOYOTA_PARAM_SP_BRAKE_HOLD = 0x4000U;
   const uint16_t TOYOTA_PARAM_SP_BRAKE_HOLD_RES = 0x2000U;
-  // HL-FEAT(low-set-speed): the comma's number on the dash, 0x399 (0x40 was the r90 "-" press on 0x361, removed in r93)
-  const uint16_t TOYOTA_PARAM_SP_DASH_SPEED = 0x40U;
   // HL-FEAT(torque-cap): bits 7-12 carry the steering torque limit setting as a code. The limit is 1500 + 50 * code for
   // codes 1-46 (1550-3800); code 0 (no setting) and codes 47-63 mean 1500, today's limit. This must decode exactly like
   // torque_cap_from_safety_param in opendbc/sunnypilot/car/toyota/torque_cap.py
@@ -688,18 +634,6 @@ static safety_config toyota_init(uint16_t param) {
   safety.toyota_hold_exit_pending = 0U;
   safety.toyota_hold_exit_pcm_left = 0U;
 
-  // HL-FEAT(low-set-speed): openpilot longitudinal only, not SecOC, not with the gas interceptor, and only with the plain
-  // torque (LKA) RX set with 0x226 and PCM_CRUISE_2, the one that carries the 0x399 check below. No frame is kept across
-  // an init: the first send needs a frame received after it
-  safety_setup.toyota_dash_speed = GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_DASH_SPEED) &&
-                                   !safety_setup.toyota_stock_longitudinal && !safety_setup.toyota_secoc &&
-                                   !safety_setup.enable_gas_interceptor && !safety_setup.toyota_lta &&
-                                   !safety_setup.toyota_alt_brake && !toyota_unsupported_dsu;
-  for (int i = 0; i < 8; i++) {
-    safety.toyota_dash_frame[i] = 0U;
-  }
-  safety.toyota_dash_sends_left = 0U;
-
   // HL-FEAT(torque-cap): set on every init, so a re-init never keeps a stale limit. It stays fixed until the next init
   uint16_t torque_cap_code = (safety_setup.current_safety_param_sp & TOYOTA_PARAM_SP_TORQUE_CAP_MASK) >> TOYOTA_PARAM_SP_TORQUE_CAP_SHIFT;
   if (torque_cap_code > TOYOTA_PARAM_SP_TORQUE_CAP_CODE_MAX) {
@@ -717,8 +651,6 @@ static safety_config toyota_init(uint16_t param) {
   } else {
     if (safety_setup.toyota_stock_longitudinal) {
       SET_TX_MSGS(TOYOTA_TX_MSGS, ret);
-    } else if (safety_setup.toyota_dash_speed) {  // HL-FEAT(low-set-speed)
-      SET_TX_MSGS(TOYOTA_LONG_DASH_SPEED_TX_MSGS, ret);
     } else {
       SET_TX_MSGS(TOYOTA_LONG_TX_MSGS, ret);
     }
@@ -750,18 +682,6 @@ static safety_config toyota_init(uint16_t param) {
       TOYOTA_PCM_CRUISE_2_ADDR_CHECK
       TOYOTA_BRAKE_HOLD_RES_ADDR_CHECK
     };
-    // HL-FEAT(low-set-speed): the same sets plus 0x399 for the comma's number on the dash
-    static const RxCheck toyota_lka_dash_speed_rx_checks[] = {
-      TOYOTA_RX_CHECKS(false)
-      TOYOTA_PCM_CRUISE_2_ADDR_CHECK
-      TOYOTA_DASH_SPEED_ADDR_CHECK
-    };
-    static const RxCheck toyota_lka_brake_hold_res_dash_speed_rx_checks[] = {
-      TOYOTA_RX_CHECKS(false)
-      TOYOTA_PCM_CRUISE_2_ADDR_CHECK
-      TOYOTA_BRAKE_HOLD_RES_ADDR_CHECK
-      TOYOTA_DASH_SPEED_ADDR_CHECK
-    };
     static const RxCheck toyota_lka_alt_brake_rx_checks[] = {
       TOYOTA_ALT_BRAKE_RX_CHECKS(false)
       TOYOTA_PCM_CRUISE_2_ADDR_CHECK
@@ -778,12 +698,8 @@ static safety_config toyota_init(uint16_t param) {
     if (!safety_setup.toyota_alt_brake) {
       if (toyota_unsupported_dsu) {
         SET_RX_CHECKS(toyota_lka_unsupported_dsu_rx_checks, ret);
-      } else if (safety_setup.toyota_brake_hold_res && safety_setup.toyota_dash_speed) {  // HL-FEAT(low-set-speed)
-        SET_RX_CHECKS(toyota_lka_brake_hold_res_dash_speed_rx_checks, ret);
       } else if (safety_setup.toyota_brake_hold_res) {
         SET_RX_CHECKS(toyota_lka_brake_hold_res_rx_checks, ret);
-      } else if (safety_setup.toyota_dash_speed) {  // HL-FEAT(low-set-speed)
-        SET_RX_CHECKS(toyota_lka_dash_speed_rx_checks, ret);
       } else {
         SET_RX_CHECKS(toyota_lka_rx_checks, ret);
       }

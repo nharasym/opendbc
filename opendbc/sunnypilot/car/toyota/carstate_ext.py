@@ -14,7 +14,6 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.toyota.values import CAR, ToyotaFlags
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_PUBLISH_FRAMES, BrakeHoldExitRule
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarState
-from opendbc.sunnypilot.car.toyota.low_set_speed import LowSetSpeed, floor_from_flags  # HL-FEAT(low-set-speed)
 from opendbc.sunnypilot.car.toyota.outside_temp import MESSAGE as OUTSIDE_TEMP_MESSAGE  # HL-FEAT(weather-caution)
 from opendbc.sunnypilot.car.toyota.outside_temp import OutsideTemp, outside_temp_supported
 from opendbc.sunnypilot.car.toyota.road_sign import RoadSign  # HL-FEAT(stop-sign)
@@ -52,12 +51,6 @@ class CarStateExt:
     self.brake_hold_frames_grant = False
     self.brake_hold_grant = False
     self.brake_hold_grant_publish = 0
-
-    # HL-FEAT(low-set-speed): the comma's own cruise ceiling below the car's lowest set speed. One rule per drive, only
-    # with the setting latched at car start; fed with each update's raw frames like the brake-hold rule (low_set_speed_feed)
-    self.low_set_speed: LowSetSpeed | None = None
-    if CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED:
-      self.low_set_speed = LowSetSpeed(floor_from_flags(CP_SP.flags), bool(CP_SP.flags & ToyotaFlagsSP.LOW_SET_SPEED_DASH))
 
     # HL-FEAT(stop-sign): the camera's own stop-sign report (0x36D, raw frames), on the measured car only; read-only
     self.road_sign: RoadSign | None = RoadSign() if CP.carFingerprint == CAR.TOYOTA_HIGHLANDER_TSS2 else None
@@ -198,24 +191,6 @@ class CarStateExt:
     """HL-FEAT(stop-sign): the raw frames of this update, before parsing (called from the Toyota CarInterface.update)."""
     self.road_sign.feed_frames(can_packets)
 
-  def low_set_speed_feed(self, can_packets) -> None:
-    """HL-FEAT(low-set-speed): the raw frames of this update, before parsing (called from the Toyota CarInterface.update):
-    the rule reads every 0x361 sample in arrival order and keeps the car's latest 0x399 frame for the dash number."""
-    self.low_set_speed.feed_frames(can_packets)
-
-  def update_low_set_speed(self, ret: structs.CarState, ret_sp: structs.CarStateSP, cp: CANParser) -> None:
-    """HL-FEAT(low-set-speed): one update of the rule on the car's own reports; what it holds is published for card (the
-    ceiling), the UI (the red MAX box) and the drive logs. The car controller sends the rule's dash_frame, which carries
-    exactly the published cruiseLowDash."""
-    rule = self.low_set_speed
-    miles = cp.vl["BODY_CONTROL_STATE_2"]["UNITS"] in (3, 4)  # 1 and 2 are km; 0 is no reading yet: no number to trust either
-    rule.update(main_on=ret.cruiseState.available, cruise_active=ret.cruiseState.enabled, pcm_state=self.pcm_acc_status,
-                dash_mph=int(cp.vl["PCM_CRUISE_SM"]["UI_SET_SPEED"]) if miles else None, v_ego=ret.vEgo,
-                standstill=ret.standstill, gas_pressed=ret.gasPressed)
-    ret_sp.cruiseLeverMinus, ret_sp.cruiseLeverPlus = rule.minus, rule.plus
-    ret_sp.cruiseLowSpeed, ret_sp.cruiseLowSpeedCluster = rule.low_speed, rule.low_speed_cluster
-    ret_sp.cruiseLowDash = rule.dash_show
-
   def update_slip_pause(self, ret: structs.CarState, ret_sp: structs.CarStateSP, cp: CANParser) -> None:
     """HL-FEAT(slip-pause): one update of the rule. vl_all holds the samples of this update only (none on most: 0x3B7 comes
     at about 3.3 Hz), which is how the rule tells a held value from a fresh one. The raw values are published whatever the
@@ -240,9 +215,6 @@ class CarStateExt:
 
     if self.brake_hold:
       self.update_brake_hold(ret_sp)
-
-    if self.low_set_speed is not None:  # HL-FEAT(low-set-speed)
-      self.update_low_set_speed(ret, ret_sp, cp)
 
     if self.road_sign is not None:  # HL-FEAT(stop-sign)
       self.road_sign.update()

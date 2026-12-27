@@ -5,7 +5,7 @@ The Highlander's forward camera sends 0x36D on bus 2 about once a second and onc
 entry). Byte 3 is the sign the dash shows: 0x71 = stop sign on the owner's logs (277 episodes, 2026-12-19); 0x72 is
 probably yield and counts as no sign. This reader keeps the latest frame and says "stop sign" only while that frame is
 0x71 and under STALE_S old. Anything else is no sign: no frame yet, a stale frame, a wrong length, another bus, another
-value. It reads raw frames (like low_set_speed.py), so a missing message can never become a CAN error, and it sends
+value. It reads raw frames, so a missing message can never become a CAN error, and it sends
 nothing. Never raises.
 """
 SIGN_ADDR = 0x36D

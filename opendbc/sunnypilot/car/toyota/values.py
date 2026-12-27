@@ -23,10 +23,7 @@ class ToyotaFlagsSP(IntFlag):
   STANDSTILL_BRAKE_HOLD = 2 ** 20      # accelerator hand-back from Toyota's standstill hold
   STANDSTILL_BRAKE_HOLD_RES = 2 ** 21  # RES hand-back as well (only together with STANDSTILL_BRAKE_HOLD)
   # 2**22: retired in r83 (brake-hold dash prompt), never reuse
-  # HL-FEAT(low-set-speed): high bits again, see low_set_speed.py. Bits 24-27 above them carry the floor setting as a code
-  # and are not members (low_set_speed.FLOOR_FLAGS_MASK): a member is a single bit
-  LOW_SET_SPEED = 2 ** 19              # the comma's own cruise ceiling below the car's lowest set speed
-  LOW_SET_SPEED_DASH = 2 ** 18         # the dash shows the comma's number (only together with LOW_SET_SPEED)
+  # 2**18, 2**19 and bits 24-27: retired (Cruise Below 18, r90 to r119), never reuse
   # HL-FIX(handback-permit): the next high bit down, see handback.py
   HANDBACK_PERMIT = 2 ** 17            # no brake permission at the hand-back after the accelerator
   # 2**16 and 2**15: retired (Angle Steering, r110 to r118), never reuse
@@ -45,7 +42,5 @@ class ToyotaSafetyFlagsSP:
   # start: 0x4000 is the highest usable bit. The RES path has its own bit so it can be switched off on its own.
   STANDSTILL_BRAKE_HOLD = 0x4000
   STANDSTILL_BRAKE_HOLD_RES = 0x2000
-  # HL-FEAT(low-set-speed): the panda lets the comma send the car's own 0x399 frame back with only the dash number lowered
-  # (0x40 was the r90 "-" press on 0x361, removed in r93)
-  DASH_SPEED = 0x40
+  # 0x40: retired (Cruise Below 18, r90 to r119), never reuse
   # 0x20 and 0x10: retired (Angle Steering, r110 to r118), never reuse

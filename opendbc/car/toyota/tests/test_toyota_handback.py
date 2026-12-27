@@ -14,7 +14,6 @@ from opendbc.car.toyota.values import ToyotaFlags
 from opendbc.sunnypilot.car.interfaces import _initialize_toyota_handback, setup_interfaces
 from opendbc.sunnypilot.car.toyota.brake_hold import BRAKE_HOLD_GRANT_WAIT_FRAMES
 from opendbc.sunnypilot.car.toyota.handback import BRAKE_REQ, GRACE_FRAMES, MAX_V, MIN_PITCH_ACCEL, PCM_ACTIVE, PCM_ACTIVE_FRAMES, HandbackPermit
-from opendbc.sunnypilot.car.toyota.low_set_speed import FLOOR_FLAGS_MASK
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
 
 ACC_CONTROL_ADDR = 0x343
@@ -173,7 +172,7 @@ class TestHandbackFlag(unittest.TestCase):
     for m in ToyotaFlagsSP:
       if m is not ToyotaFlagsSP.HANDBACK_PERMIT:
         self.assertEqual(0, m.value & bit, m.name)
-    self.assertEqual(0, FLOOR_FLAGS_MASK & bit)  # the low-set-speed floor code sits in bits 24-27
+    self.assertEqual(0, (0xF << 24) & bit)  # bits 24-27 are retired (the Cruise Below 18 floor code)
     self.assertNotEqual(2 ** 22, bit)            # retired in r83, never reuse
 
   def test_no_flag_no_rule(self):
