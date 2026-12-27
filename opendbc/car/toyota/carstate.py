@@ -7,7 +7,6 @@ from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.toyota.values import ToyotaFlags, CAR, DBC, STEER_THRESHOLD, NO_STOP_TIMER_CAR, \
                                                   TSS2_CAR, EPS_SCALE
-from opendbc.sunnypilot.car.toyota.angle_steer import angle_steer_latched  # HL-FEAT(wheel-limit)
 from opendbc.sunnypilot.car.toyota.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
 
@@ -63,16 +62,6 @@ class CarState(CarStateBase, CarStateExt):
     self.accurate_steer_angle_seen = False
     self.angle_offset = FirstOrderFilter(None, 60.0, DT_CTRL, initialized=False)
 
-    # HL-FEAT(angle-steer): the EPS's own angle (STEER_TORQUE_SENSOR.STEER_ANGLE), the frame STEERING_LTA commands are in and
-    # the one the panda compares them with. out.steeringAngleDeg + out.steeringAngleOffsetDeg equals it only once the offset
-    # filter has a value, so the angle rules read it here
-    self.torque_sensor_angle_deg = 0.
-    # and the EPS's own word on whether it is steering by STEERING_LTA (EPS_STATUS.LTA_STATE: 5 active, 1 standby)
-    self.eps_lta_state = 0
-    self.angle_limit_ended = 0  # HL-FEAT(angle-limit): written by the car controller, published one frame later
-    self.angle_wheel_ended = 0  # HL-FEAT(wheel-limit): the same for the wheel limit
-    self.pcs_faulted = False    # HL-FEAT(wheel-limit): the pre-collision system's own fault on the dash (angle drives only)
-
     # HL-FIX(lkas-button): was the camera's last LKAS_HUD its off look; None = no sample yet (the first is a baseline)
     self.lkas_hud_off: bool | None = None
     self.distance_button = 0
@@ -126,7 +115,6 @@ class CarState(CarStateBase, CarStateExt):
     ret.steeringAngleDeg = cp.vl["STEER_ANGLE_SENSOR"]["STEER_ANGLE"] + cp.vl["STEER_ANGLE_SENSOR"]["STEER_FRACTION"]
     ret.steeringRateDeg = cp.vl["STEER_ANGLE_SENSOR"]["STEER_RATE"]
     torque_sensor_angle_deg = cp.vl["STEER_TORQUE_SENSOR"]["STEER_ANGLE"]
-    self.torque_sensor_angle_deg = torque_sensor_angle_deg  # HL-FEAT(angle-steer)
 
     # On some cars, the angle measurement is non-zero while initializing
     if abs(torque_sensor_angle_deg) > 1e-3 and not bool(cp.vl["STEER_TORQUE_SENSOR"]["STEER_ANGLE_INITIALIZING"]):
@@ -157,12 +145,6 @@ class CarState(CarStateBase, CarStateExt):
     ret_sp.epsLkaState = int(cp.vl["EPS_STATUS"]["LKA_STATE"])
 
     if self.CP.steerControlType == SteerControlType.angle:
-      # HL-FEAT(angle-steer): only here: the DBCs of the cars that cannot steer by angle have no LTA_STATE
-      self.eps_lta_state = int(cp.vl["EPS_STATUS"]["LTA_STATE"])
-      ret_sp.angleLimitEnded = self.angle_limit_ended  # HL-FEAT(angle-limit): what the car controller's rules decided
-      ret_sp.angleWheelEnded = self.angle_wheel_ended  # HL-FEAT(wheel-limit)
-      if angle_steer_latched(self.CP_SP):  # HL-FEAT(wheel-limit): the cars that steer by angle by design read nothing new
-        self.pcs_faulted = cp_cam.vl["PCS_HUD"]["PCS_INDICATOR"] == 2
       ret.steerFaultTemporary = ret.steerFaultTemporary or cp.vl["EPS_STATUS"]["LTA_STATE"] in TEMP_STEER_FAULTS
       ret.steerFaultPermanent = ret.steerFaultPermanent or cp.vl["EPS_STATUS"]["LTA_STATE"] in PERM_STEER_FAULTS
 

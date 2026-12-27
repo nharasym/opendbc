@@ -406,37 +406,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
     },
   };
 
-  // HL-FEAT(angle-steer): the Highlander steered by angle by the ToyotaAngleSteering switch (toyota_sp_angle_steering,
-  // openpilot/opendbc sunnypilot/car/toyota/angle_steer.py). The angle moves under the vehicle-model limits (lateral
-  // acceleration and jerk, as on Tesla) instead of the speed table, and three bounds the table rules do not have hold
-  // while a request is set:
-  //  - the angle is within what the EPS accepts, or the wheel limit setting (the table rules bound it only while NOT steering),
-  //  - the angle is within TOYOTA_SP_LTA_MAX_TRACK_ERROR of the recent measured wheel angles (their smallest and largest
-  //    sample, so a little more while the wheel moves): a target far from the wheel is what makes an EPS in angle mode
-  //    pull hard against the driver and snap back on release. openpilot keeps it within 6 deg,
-  //  - within TOYOTA_SP_LTA_MAX_TRACK_ERROR_FIRM while the driver pushes beyond TOYOTA_LTA_MAX_DRIVER_TORQUE (openpilot: 3 deg),
-  //  - no request at all while the driver pushes beyond TOYOTA_SP_LTA_MAX_USER_TORQUE (openpilot drops it at that torque).
-  // The bounds are on where the target is, not on the EPS's force toward it: that is bounded by toyota_lta_max_meas_torque.
-  // With toyota_sp_angle_torque_feel the firm bound REPLACES comma's "no EPS torque while the driver pushes beyond
-  // TOYOTA_LTA_MAX_DRIVER_TORQUE": the EPS may keep its torque under a firm hand, as it always could with torque steering
-  // on this car, but only toward a target next to the wheel. Without it comma's rule holds as well.
-  static const AngleSteeringLimits TOYOTA_SP_ANGLE_STEERING_LIMITS = {
-    .max_angle = 1657,  // EPS only accepts up to 94.9461
-    .angle_deg_to_can = 17.452007f,
-    .frequency = 50U,
-  };
-
-  // TOYOTA_HIGHLANDER_TSS2's vehicle model, the same numbers openpilot limits with (tests/test_toyota_angle_steer.py)
-  static const AngleSteeringParams TOYOTA_SP_ANGLE_STEERING_PARAMS = {
-    .slip_factor = -0.0007436342403362278f,  // calc_slip_factor(VM)
-    .steer_ratio = 16.f,
-    .wheelbase = 2.8194f,
-  };
-
-  const int TOYOTA_SP_LTA_MAX_TRACK_ERROR = 140;      // 8 deg
-  const int TOYOTA_SP_LTA_MAX_TRACK_ERROR_FIRM = 70;  // 4 deg
-  const int TOYOTA_SP_LTA_MAX_USER_TORQUE = 500;      // the car controller's MAX_USER_TORQUE
-
+  const int TOYOTA_LTA_MAX_MEAS_TORQUE = 1500;
   const int TOYOTA_LTA_MAX_DRIVER_TORQUE = 150;
 
   // longitudinal limits
@@ -506,36 +476,9 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
         tx = false;
       }
     } else {
-      // HL-FEAT(angle-steer): read once, for comma's wind-down rule below and for this mode's firm tracking bound
-      const bool driver_firm = toyota_torque_over_limit(&safety.torque_driver, TOYOTA_LTA_MAX_DRIVER_TORQUE);
-
       // check angle rate limits and inactive angle
-      if (safety_setup.toyota_sp_angle_steering) {
-        // HL-FEAT(angle-steer): vehicle-model limits and inactive angle, then this mode's bounds on a set request
-        if (steer_angle_cmd_checks_vm(lta_angle, steer_control_enabled, TOYOTA_SP_ANGLE_STEERING_LIMITS, TOYOTA_SP_ANGLE_STEERING_PARAMS)) {
-          tx = false;
-        }
-
-        if (steer_control_enabled) {
-          // HL-FEAT(wheel-limit): 94.9461 deg unless this drive was started with a higher wheel limit (toyota_init). With no
-          // request, and as the last angle after a refused frame, the shared checks above keep to 94.9461 whatever it is
-          if (safety_max_limit_check(lta_angle, safety_setup.toyota_sp_angle_max, -safety_setup.toyota_sp_angle_max)) {
-            tx = false;
-          }
-
-          const int track_error = driver_firm ? TOYOTA_SP_LTA_MAX_TRACK_ERROR_FIRM : TOYOTA_SP_LTA_MAX_TRACK_ERROR;
-          if (safety_max_limit_check(lta_angle, safety.angle_meas.max + track_error, safety.angle_meas.min - track_error)) {
-            tx = false;
-          }
-
-          if (toyota_torque_over_limit(&safety.torque_driver, TOYOTA_SP_LTA_MAX_USER_TORQUE)) {
-            tx = false;
-          }
-        }
-      } else {
-        if (steer_angle_cmd_checks(lta_angle, steer_control_enabled, TOYOTA_ANGLE_STEERING_LIMITS)) {
-          tx = false;
-        }
+      if (steer_angle_cmd_checks(lta_angle, steer_control_enabled, TOYOTA_ANGLE_STEERING_LIMITS)) {
+        tx = false;
       }
 
       if (lta_request != lta_request2) {
@@ -553,13 +496,11 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
       }
 
       // check if we should wind down torque
-      // HL-FEAT(angle-steer): not under the torque-like hand rule, where the firm tracking bound above stands in for it
-      if (driver_firm && (torque_wind_down != 0U) && !safety_setup.toyota_sp_angle_torque_feel) {
+      if (toyota_torque_over_limit(&safety.torque_driver, TOYOTA_LTA_MAX_DRIVER_TORQUE) && (torque_wind_down != 0U)) {
         tx = false;
       }
 
-      // HL-FEAT(angle-limit): comma's 1500 unless this drive was started with a higher angle force limit (toyota_init)
-      if (toyota_torque_over_limit(&safety.torque_meas, safety_setup.toyota_lta_max_meas_torque) && (torque_wind_down != 0U)) {
+      if (toyota_torque_over_limit(&safety.torque_meas, TOYOTA_LTA_MAX_MEAS_TORQUE) && (torque_wind_down != 0U)) {
         tx = false;
       }
     }
@@ -698,10 +639,6 @@ static safety_config toyota_init(uint16_t param) {
   const uint16_t TOYOTA_PARAM_SP_BRAKE_HOLD_RES = 0x2000U;
   // HL-FEAT(low-set-speed): the comma's number on the dash, 0x399 (0x40 was the r90 "-" press on 0x361, removed in r93)
   const uint16_t TOYOTA_PARAM_SP_DASH_SPEED = 0x40U;
-  // HL-FEAT(angle-steer): the Highlander steered by angle, and the torque-like hand rule on top of it (0x08 is left free
-  // for upstream's next flag)
-  const uint16_t TOYOTA_PARAM_SP_ANGLE_STEERING = 0x20U;
-  const uint16_t TOYOTA_PARAM_SP_ANGLE_TORQUE_FEEL = 0x10U;
   // HL-FEAT(torque-cap): bits 7-12 carry the steering torque limit setting as a code. The limit is 1500 + 50 * code for
   // codes 1-46 (1550-3800); code 0 (no setting) and codes 47-63 mean 1500, today's limit. This must decode exactly like
   // torque_cap_from_safety_param in opendbc/sunnypilot/car/toyota/torque_cap.py
@@ -710,15 +647,6 @@ static safety_config toyota_init(uint16_t param) {
   const uint16_t TOYOTA_PARAM_SP_TORQUE_CAP_CODE_MAX = 46U;
   const int TOYOTA_TORQUE_CAP_BASE = 1500;
   const int TOYOTA_TORQUE_CAP_STEP = 50;
-  // HL-FEAT(angle-limit): comma's EPS torque limit for angle-steered cars, and the highest code of the angle force limit
-  const int TOYOTA_LTA_MAX_MEAS_TORQUE = 1500;
-  const uint16_t TOYOTA_PARAM_SP_ANGLE_LIMIT_MASK = 0x0780U;  // the code: the lower four of the torque limit's six bits
-  // HL-FEAT(wheel-limit): the wheel limit's code, 0-7, in three bits that mean nothing on a car steered by angle: the dash
-  // speed's (code bit 0) and the upper two of the torque limit's six (code bits 1-2)
-  const uint16_t TOYOTA_PARAM_SP_WHEEL_LIMIT_LOW = 0x40U;
-  const uint16_t TOYOTA_PARAM_SP_WHEEL_LIMIT_HIGH_SHIFT = 11U;
-  const int TOYOTA_WHEEL_LIMIT_BASE = 1657;  // 94.9461 deg
-  const int TOYOTA_WHEEL_LIMIT_STEP = 175;   // 10 deg (174.5)
 
 #ifdef ALLOW_DEBUG
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
@@ -745,26 +673,14 @@ static safety_config toyota_init(uint16_t param) {
     safety_setup.enable_gas_interceptor = false;
   }
 
-  // HL-FEAT(angle-steer): only on top of the LTA bit and only with the layout the mode was built for: not SecOC, not alt
-  // brake, not a DSU-less car, not with the gas interceptor (openpilot's latch has the same list). Any other combination
-  // runs comma's LTA rules
-  safety_setup.toyota_sp_angle_steering = safety_setup.toyota_lta &&
-                                          GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_ANGLE_STEERING) &&
-                                          !safety_setup.toyota_secoc && !safety_setup.toyota_alt_brake &&
-                                          !toyota_unsupported_dsu && !safety_setup.enable_gas_interceptor;
-  safety_setup.toyota_sp_angle_torque_feel = safety_setup.toyota_sp_angle_steering &&
-                                             GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_ANGLE_TORQUE_FEEL);
-
-  // HL-FEAT(brake-hold): openpilot longitudinal only, not SecOC, not with the gas interceptor. The RES path also needs an
-  // RX set that carries the 0x361 check below: the plain torque (LKA) set with 0x226 and the DSU's PCM_CRUISE_2, or the
-  // LTA set of the Highlander steered by angle (HL-FEAT(angle-steer)).
+  // HL-FEAT(brake-hold): openpilot longitudinal only, not SecOC, not with the gas interceptor. The RES path also needs the
+  // plain torque (LKA) RX set with 0x226 and the DSU's PCM_CRUISE_2, the only one that carries the 0x361 check below.
   safety_setup.toyota_brake_hold = GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_BRAKE_HOLD) &&
                                    !safety_setup.toyota_stock_longitudinal && !safety_setup.toyota_secoc &&
                                    !safety_setup.enable_gas_interceptor;
   safety_setup.toyota_brake_hold_res = safety_setup.toyota_brake_hold &&
                                        GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_BRAKE_HOLD_RES) &&
-                                       (!safety_setup.toyota_lta || safety_setup.toyota_sp_angle_steering) &&
-                                       !safety_setup.toyota_alt_brake && !toyota_unsupported_dsu;
+                                       !safety_setup.toyota_lta && !safety_setup.toyota_alt_brake && !toyota_unsupported_dsu;
   safety.toyota_pcm_hold_prev = false;
   safety.toyota_res_prev = true;
   safety.toyota_res_edge_age = TOYOTA_RES_AGE_MAX;
@@ -789,28 +705,7 @@ static safety_config toyota_init(uint16_t param) {
   if (torque_cap_code > TOYOTA_PARAM_SP_TORQUE_CAP_CODE_MAX) {
     torque_cap_code = 0U;
   }
-  // HL-FEAT(angle-limit): a car steered by angle has no torque limit: there the bits are the angle force limit's (below)
-  safety_setup.toyota_steer_max = TOYOTA_TORQUE_CAP_BASE + (safety_setup.toyota_lta ? 0 : (TOYOTA_TORQUE_CAP_STEP * (int)torque_cap_code));
-
-  // HL-FEAT(angle-limit): the EPS torque beyond which an angle-steered car may not ask for force. comma's 1500 on every car;
-  // the Highlander steered by the Angle Steering switch may be started with a higher one, 1500 + 50 * code for codes 1-15
-  // (1550-2250), and only under comma's hand rule, where a firm push winds the force down whatever the limit is. This must
-  // decode exactly like latched_angle_limit in opendbc/sunnypilot/car/toyota/angle_limit.py. Set on every init and fixed until
-  // the next one, like the torque limit
-  safety_setup.toyota_lta_max_meas_torque = TOYOTA_LTA_MAX_MEAS_TORQUE;
-  // HL-FEAT(wheel-limit): and the largest wheel angle a set request may carry: 94.9461 deg, or 95 + 10 * code deg for codes 1-7
-  // (105-165) under the same two conditions. This must decode exactly like latched_wheel_limit in
-  // opendbc/sunnypilot/car/toyota/wheel_limit.py
-  safety_setup.toyota_sp_angle_max = TOYOTA_WHEEL_LIMIT_BASE;
-  if (safety_setup.toyota_sp_angle_steering && !safety_setup.toyota_sp_angle_torque_feel) {
-    const uint16_t param_sp = safety_setup.current_safety_param_sp;
-    const uint16_t force_code = (param_sp & TOYOTA_PARAM_SP_ANGLE_LIMIT_MASK) >> TOYOTA_PARAM_SP_TORQUE_CAP_SHIFT;
-    safety_setup.toyota_lta_max_meas_torque += TOYOTA_TORQUE_CAP_STEP * (int)force_code;
-
-    const uint16_t wheel_code_high = (param_sp >> TOYOTA_PARAM_SP_WHEEL_LIMIT_HIGH_SHIFT) & 3U;
-    const int wheel_code = (2 * (int)wheel_code_high) + (GET_FLAG(param_sp, TOYOTA_PARAM_SP_WHEEL_LIMIT_LOW) ? 1 : 0);
-    safety_setup.toyota_sp_angle_max += TOYOTA_WHEEL_LIMIT_STEP * wheel_code;
-  }
+  safety_setup.toyota_steer_max = TOYOTA_TORQUE_CAP_BASE + (TOYOTA_TORQUE_CAP_STEP * (int)torque_cap_code);
 
   safety_config ret;
   if (safety_setup.toyota_secoc) {
@@ -842,19 +737,8 @@ static safety_config toyota_init(uint16_t param) {
       TOYOTA_RX_CHECKS(true)
       TOYOTA_PCM_CRUISE_2_ADDR_CHECK
     };
-    // HL-FEAT(angle-steer): the same set plus 0x361 for the RES hand-back (HL-FEAT(brake-hold)), which under the LTA bit
-    // is only ever on for the Highlander steered by angle
-    static const RxCheck toyota_lta_brake_hold_res_rx_checks[] = {
-      TOYOTA_RX_CHECKS(true)
-      TOYOTA_PCM_CRUISE_2_ADDR_CHECK
-      TOYOTA_BRAKE_HOLD_RES_ADDR_CHECK
-    };
 
-    if (safety_setup.toyota_brake_hold_res) {  // HL-FEAT(angle-steer)
-      SET_RX_CHECKS(toyota_lta_brake_hold_res_rx_checks, ret);
-    } else {
-      SET_RX_CHECKS(toyota_lta_rx_checks, ret);
-    }
+    SET_RX_CHECKS(toyota_lta_rx_checks, ret);
   } else {
     static const RxCheck toyota_lka_rx_checks[] = {
       TOYOTA_RX_CHECKS(false)
