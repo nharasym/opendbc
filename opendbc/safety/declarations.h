@@ -427,6 +427,7 @@ typedef struct {
   int toyota_dbc_eps_torque_factor;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
   int toyota_steer_max;               // HL-FEAT(torque-cap): the LKA torque limit, latched by toyota_init from SP bits 7-12
   int toyota_lta_max_meas_torque;     // HL-FEAT(angle-limit): the EPS torque limit in angle mode, latched by toyota_init (1500 = comma's)
+  int toyota_sp_angle_max;            // HL-FEAT(wheel-limit): the largest angle of a set request in the mode below, CAN units (1657 = 94.9461 deg)
   bool toyota_brake_hold;             // HL-FEAT(brake-hold): accelerator hand-back from the PCM standstill hold
   bool toyota_brake_hold_res;         // HL-FEAT(brake-hold): RES hand-back as well
   bool toyota_dash_speed;             // HL-FEAT(low-set-speed): the comma may send the car's 0x399 frame back with a lower number

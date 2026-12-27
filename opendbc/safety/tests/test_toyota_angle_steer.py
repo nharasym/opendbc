@@ -32,7 +32,7 @@ from opendbc.car.toyota.values import ToyotaSafetyFlags
 from opendbc.car.vehicle_model import VehicleModel, calc_slip_factor
 from opendbc.safety.tests.common import CANPackerSafety, MAX_SAMPLE_VALS
 from opendbc.safety.tests.libsafety import libsafety_py
-from opendbc.sunnypilot.car.toyota import angle_limit, angle_steer
+from opendbc.sunnypilot.car.toyota import angle_limit, angle_steer, wheel_limit
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 HIGHLANDER = "TOYOTA_HIGHLANDER_TSS2"
@@ -62,6 +62,7 @@ class TestToyotaAngleSteer(toyota_tests.TestToyotaSafetyAngle):
   SAFETY_PARAM_SP = ANGLE
   TORQUE_FEEL = False
   LATERAL_FREQUENCY = 50  # Hz
+  MAX_REQUEST = MAX_ANGLE  # HL-FEAT(wheel-limit): the largest angle of a set request, CAN units
 
   @classmethod
   def setUpClass(cls):
@@ -188,13 +189,16 @@ class TestToyotaAngleSteer(toyota_tests.TestToyotaSafetyAngle):
 
   def test_request_within_what_the_eps_accepts(self):
     self.safety.set_controls_allowed(True)
+    top = self.MAX_REQUEST  # HL-FEAT(wheel-limit): MAX_ANGLE unless the drive was started with a higher wheel limit
     for sign in (-1, 1):
-      self._wheel_at(sign * MAX_ANGLE)
-      self.assertTrue(self._tx(self._lta_units(sign * MAX_ANGLE)))
+      for units in {MAX_ANGLE, top}:
+        self._wheel_at(sign * units)
+        self.safety.set_desired_angle_last(sign * units)
+        self.assertTrue(self._tx(self._lta_units(sign * units)))
       # the wheel beyond it, the angle with it: no request there (comma's rules bound the angle only without a request)
-      self._wheel_at(sign * (MAX_ANGLE + 20))
-      self.safety.set_desired_angle_last(sign * (MAX_ANGLE + 1))
-      self.assertFalse(self._tx(self._lta_units(sign * (MAX_ANGLE + 1))))
+      self._wheel_at(sign * (top + 20))
+      self.safety.set_desired_angle_last(sign * (top + 1))
+      self.assertFalse(self._tx(self._lta_units(sign * (top + 1))))
       # without a request the angle is the wheel's, clipped to what the EPS accepts
       self._wheel_at(sign * (MAX_ANGLE + 20))
       self.assertTrue(self._tx(self._lta_units(sign * MAX_ANGLE, req=False)))
@@ -417,6 +421,24 @@ class TestToyotaAngleLimitNotUnderTorqueFeel(TestToyotaAngleSteer):
   TORQUE_FEEL = True
 
 
+# HL-FEAT(wheel-limit): the largest wheel angle of a set request raised by the ToyotaAngleSteeringWheel setting. The whole suite
+# again: every rule but that one is as at 95, the idle frames among them
+class TestToyotaWheelLimit105(TestToyotaAngleSteer):
+  SAFETY_PARAM_SP = ANGLE | wheel_limit.wheel_limit_param(1)
+  MAX_REQUEST = 1832
+
+
+class TestToyotaWheelLimit165WithForce(TestToyotaAngleSteer):
+  SAFETY_PARAM_SP = ANGLE | wheel_limit.wheel_limit_param(7) | 15 << 7
+  MAX_REQUEST = 2882
+  MAX_MEAS_TORQUE = 2250
+
+
+class TestToyotaWheelLimitNotUnderTorqueFeel(TestToyotaAngleSteer):
+  SAFETY_PARAM_SP = ANGLE | FEEL | wheel_limit.wheel_limit_param(7)
+  TORQUE_FEEL = True
+
+
 class TestToyotaAngleSteerBrakeHold(toyota_tests.ToyotaBrakeHoldTestBase, TestToyotaAngleSteer):
   """The RES hand-back under this mode: the whole brake-hold rule suite, with the LTA RX set that carries 0x361."""
   SAFETY_PARAM_SP = ANGLE | FEEL | BRAKE_HOLD | BRAKE_HOLD_RES
@@ -492,7 +514,8 @@ class TestToyotaAngleSteerConfigs(unittest.TestCase):
              (73, ANGLE, False), (73, 0, False))
     for param, param_sp, raises in modes:
       for code in range(64):
-        limit = 1500 + 50 * code if raises and code <= 15 else 1500
+        # HL-FEAT(wheel-limit), changed on purpose: the upper two of the six bits are the wheel limit's in this mode
+        limit = 1500 + 50 * (code & 15) if raises else 1500
         safety.init_tests()
         safety.set_current_safety_param_sp(param_sp | code << 7)
         safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
@@ -509,10 +532,45 @@ class TestToyotaAngleSteerConfigs(unittest.TestCase):
             values = {"STEER_REQUEST": 1, "STEER_REQUEST_2": 1, "STEER_ANGLE_CMD": 0., "TORQUE_WIND_DOWN": 100}
             self.assertEqual(ok, bool(safety.safety_tx_hook(packer.make_can_msg_safety("STEERING_LTA", 0, values))), (code, torque))
     # a re-init never keeps the last drive's
-    for code, limit in ((15, 2250), (0, 1500), (5, 1750), (16, 1500), (15, 2250), (1, 1550)):
+    for code, limit in ((15, 2250), (0, 1500), (5, 1750), (16, 1500), (31, 2250), (1, 1550)):
       safety.set_current_safety_param_sp(ANGLE | code << 7)
       safety.set_safety_hooks(CarParams.SafetyModel.toyota, 73 | LTA)
       self.assertEqual(limit, safety.safety_a.setup.toyota_lta_max_meas_torque)
+    safety.init_tests()
+
+  def test_wheel_limit_of_every_code(self):
+    # HL-FEAT(wheel-limit): all 8 codes in every steering mode: raised in this mode under comma's hand rule, 1657 (94.9461 deg)
+    # everywhere else, the same in both redundant copies, as openpilot decodes it and never under what openpilot may send; the
+    # force limit next to it keeps its own value, and the three bits are no dash speed and no torque limit here
+    safety = libsafety_py.libsafety
+    hold = BRAKE_HOLD | BRAKE_HOLD_RES
+    modes = ((73 | LTA, ANGLE, True), (73 | LTA, ANGLE | hold, True), (73 | LTA, ANGLE | FEEL, False), (73 | LTA, 0, False), (73 | LTA, FEEL, False),
+             (73 | LTA | ToyotaSafetyFlags.SECOC, ANGLE, False), (73 | LTA | ToyotaSafetyFlags.ALT_BRAKE, ANGLE, False),
+             (73 | LTA, ANGLE | ToyotaSafetyFlagsSP.UNSUPPORTED_DSU, False), (73 | LTA, ANGLE | ToyotaSafetyFlagsSP.GAS_INTERCEPTOR, False),
+             (73, ANGLE, False), (73, 0, False))
+    for param, param_sp, raises in modes:
+      for code in range(8):
+        for force in (0, 6, 15):
+          sp = param_sp | wheel_limit.wheel_limit_param(code) | force << 7
+          safety.init_tests()
+          safety.set_current_safety_param_sp(sp)
+          safety.set_safety_hooks(CarParams.SafetyModel.toyota, param)
+          safety.set_current_safety_param_sp(0)
+          for copy in (safety.safety_a.setup, safety.safety_b.setup):
+            self.assertEqual(1657 + 175 * code if raises else 1657, copy.toyota_sp_angle_max, (param, param_sp, code))
+            self.assertEqual(1500 + 50 * force if raises else 1500, copy.toyota_lta_max_meas_torque, (param, param_sp, code))
+            if param & LTA:
+              self.assertEqual((False, 1500), (bool(copy.toyota_dash_speed), copy.toyota_steer_max))
+          if raises:
+            limit = wheel_limit.latched_wheel_limit(structs.CarParamsSP(flags=int(ToyotaFlagsSP.ANGLE_STEERING), safetyParam=sp))
+            self.assertEqual(95 + 10 * code, limit)
+            sent = round((limit if code else angle_steer.STEER_ANGLE_MAX) / 0.0573)
+            self.assertTrue(0 <= safety.safety_a.setup.toyota_sp_angle_max - sent <= 3, (code, sent))
+    # a re-init never keeps the last drive's
+    for code in (7, 0, 3, 0):
+      safety.set_current_safety_param_sp(ANGLE | wheel_limit.wheel_limit_param(code))
+      safety.set_safety_hooks(CarParams.SafetyModel.toyota, 73 | LTA)
+      self.assertEqual(1657 + 175 * code, safety.safety_a.setup.toyota_sp_angle_max)
     safety.init_tests()
 
   def test_inert_bits_keep_commas_rules(self):

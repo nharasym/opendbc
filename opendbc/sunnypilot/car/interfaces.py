@@ -28,6 +28,7 @@ from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafety
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
 from opendbc.sunnypilot.car.toyota.angle_limit import angle_limit_code  # HL-FEAT(angle-limit)
 from opendbc.sunnypilot.car.toyota.angle_steer import angle_steer_latched, angle_steer_supported, torque_feel_latched  # HL-FEAT(angle-steer)
+from opendbc.sunnypilot.car.toyota.wheel_limit import wheel_limit_code, wheel_limit_param  # HL-FEAT(wheel-limit)
 from opendbc.sunnypilot.car.toyota.brake_hold import plain_torque_rx_set, res_hand_back_supported
 from opendbc.sunnypilot.car.toyota.low_set_speed import FLOOR_DEFAULT_MPH, MEASURED_CAR, flags_floor_code  # HL-FEAT(low-set-speed)
 from opendbc.sunnypilot.car.toyota.torque_cap import TORQUE_CAP_SHIFT, torque_cap_code, torque_cap_supported  # HL-FEAT(torque-cap)
@@ -220,6 +221,7 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
     _initialize_toyota_brake_hold(CP, CP_SP, params_dict)
     _initialize_toyota_torque_cap(CP, CP_SP, params_dict)  # HL-FEAT(torque-cap)
     _initialize_toyota_angle_limit(CP_SP, params_dict)  # HL-FEAT(angle-limit)
+    _initialize_toyota_wheel_limit(CP_SP, params_dict)  # HL-FEAT(wheel-limit)
     _initialize_toyota_low_set_speed(CP, CP_SP, params_dict)  # HL-FEAT(low-set-speed)
     _initialize_toyota_handback(CP, CP_SP, params_dict)  # HL-FIX(handback-permit)
 
@@ -362,3 +364,13 @@ def _initialize_toyota_angle_limit(CP_SP: structs.CarParamsSP, params_dict: dict
   code = angle_limit_code(params_dict.get("ToyotaAngleSteeringForce"))
   if code > 0:
     CP_SP.safetyParam |= code << TORQUE_CAP_SHIFT
+
+
+def _initialize_toyota_wheel_limit(CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  """HL-FEAT(wheel-limit): ToyotaAngleSteeringWheel, latched here at car start as a code in three bits of CarParamsSP.safetyParam
+  that mean nothing on a drive steered by angle (opendbc/sunnypilot/car/toyota/wheel_limit.py), for the panda and the car
+  controller. Only on top of the Angle Steering latch and only without Torque-Like Feel. Code 0 sets nothing: the setting at 95
+  and any value off the 105..165 grid of 10."""
+  if not angle_steer_latched(CP_SP) or torque_feel_latched(CP_SP):
+    return
+  CP_SP.safetyParam |= wheel_limit_param(wheel_limit_code(params_dict.get("ToyotaAngleSteeringWheel")))

@@ -56,6 +56,8 @@ What the tests show, each under both hand rules:
 
 6. HL-FEAT(angle-limit): the same drives with a raised force limit (ToyotaAngleSteeringForce), the panda and the car side each
    decoding it from the same bits, and the negative control: a raised car side against a panda at 1500 gets frames refused.
+7. HL-FEAT(wheel-limit): the same with a raised wheel limit (ToyotaAngleSteeringWheel): tight corners past 95 deg, scripted and
+   random, with nothing refused that is not refused at 95 and never an idle frame beyond 94.9461 deg, and the negative control.
 
 The one test marked expectedFailure says above itself what it shows and why it is left failing.
 
@@ -104,13 +106,13 @@ NO_PERMISSION = "request without the panda's permission"
 CASCADE = "angle step over the jerk limit, from the panda's last angle"
 
 
-def build_interface(torque_feel: bool, force: int = PANDA_EPS_MAX):
+def build_interface(torque_feel: bool, force: int = PANDA_EPS_MAX, wheel: int = 95):
   CarInterface = interfaces[HIGHLANDER]
   CP = CarInterface.get_params(HIGHLANDER, FINGERPRINT, [], alpha_long=True, is_release=False, docs=False)
   CP.flags |= ToyotaFlags.HYBRID.value
   CP_SP = CarInterface.get_params_sp(CP, HIGHLANDER, FINGERPRINT, [], alpha_long=True, is_release_sp=False, docs=False)
   settings = dict(CAR_SETTINGS, ToyotaAngleSteering="1", ToyotaAngleSteeringTorqueFeel="1" if torque_feel else "0",
-                  ToyotaAngleSteeringForce=str(force))
+                  ToyotaAngleSteeringForce=str(force), ToyotaAngleSteeringWheel=str(wheel))
   setup_interfaces(CarInterface, CP, CP_SP, [{k: v} for k, v in settings.items()])
   return CarInterface(CP, CP_SP)
 
@@ -140,7 +142,8 @@ def over(lo: int, hi: int, limit: int) -> bool:
   return (lo > limit or lo < -limit) and (hi > limit or hi < -limit)
 
 
-def pandas_reasons(lta: Lta, units: int, panda: Panda, torque_feel: bool, VM, limits, eps_max: int = PANDA_EPS_MAX) -> list[str]:
+def pandas_reasons(lta: Lta, units: int, panda: Panda, torque_feel: bool, VM, limits, eps_max: int = PANDA_EPS_MAX,
+                   request_max: int = MAX_ANGLE) -> list[str]:
   """The panda's rules for a STEERING_LTA frame in this mode (toyota_tx_hook and opendbc/safety/lateral.h), written out
   again here so a refused frame can say why. Not modelled: the count of frames per 250 ms."""
   reasons = []
@@ -154,7 +157,7 @@ def pandas_reasons(lta: Lta, units: int, panda: Panda, torque_feel: bool, VM, li
         reasons.append(CASCADE)
       if abs(units) > int(get_max_angle_vm(v, VM, limits) * DEG_TO_CAN + 1.):
         reasons.append("angle over the lateral acceleration limit")
-    if abs(units) > MAX_ANGLE:
+    if abs(units) > request_max:
       reasons.append("request beyond what the EPS accepts")
     track = TRACK_FIRM if firm else TRACK
     if units > panda.wheel_max + track or units < panda.wheel_min - track:
@@ -183,10 +186,10 @@ class Drive:
   shown when `lead` newer ones are on the bus; the car's other frames 20 ms later per sample of lead).
   watchdog=False keeps EPS_STATUS.LTA_STATE from the rules (the negative control for the watchdog)."""
 
-  def __init__(self, safety, torque_feel: bool, panda_param_sp=None, lead=0, watchdog=True, force=PANDA_EPS_MAX):
+  def __init__(self, safety, torque_feel: bool, panda_param_sp=None, lead=0, watchdog=True, force=PANDA_EPS_MAX, wheel=95):
     self.safety = safety
     self.torque_feel = torque_feel
-    self.CI = build_interface(torque_feel, force)
+    self.CI = build_interface(torque_feel, force, wheel)
     self.rule = self.CI.CC.angle_steer
     assert self.rule is not None and self.rule.torque_feel == torque_feel
     if not watchdog:
@@ -200,6 +203,7 @@ class Drive:
     safety.set_current_safety_param_sp(0)  # the mode latched its SP at init
     self.panda_feel = bool(safety.safety_a.setup.toyota_sp_angle_torque_feel)
     self.eps_max = int(safety.safety_a.setup.toyota_lta_max_meas_torque)  # the panda's own, HL-FEAT(angle-limit)
+    self.request_max = int(safety.safety_a.setup.toyota_sp_angle_max)  # HL-FEAT(wheel-limit)
     self.packer = CANPacker(DBC)
     self.t = 1_000_000_000  # ns
     self.frame = 0
@@ -217,6 +221,7 @@ class Drive:
     self.sensor_phase = 0     # the control frame parity the car's 50 Hz STEER_TORQUE_SENSOR comes on (0: with our STEERING_LTA)
     self.sensor_slip = False  # set for a frame: the car's 50 Hz clock is not ours, a sample comes a frame early or is missed
     self.odd_samples = 0      # counted by the random drive: torque samples that lasted one control frame between two STEERING_LTA
+    self.wheel_max = A.STEER_ANGLE_MAX if wheel == 95 else float(wheel)  # HL-FEAT(wheel-limit)
     self.sent: list[Lta] = []
     self.seen: list[Panda] = []  # per sent frame, what the panda held when it judged it
     self.blocked: list[tuple[int, int, bytes, dict]] = []
@@ -284,14 +289,14 @@ class Drive:
         units = int.from_bytes(dat[1:3], "big", signed=True)
         lta = Lta(req, units * ANGLE_UNIT, dat[5], ok)
         assert lta.wind_down in (0, 100) and (lta.req or lta.wind_down == 0)
-        assert abs(lta.angle) <= A.STEER_ANGLE_MAX + ANGLE_UNIT
+        assert abs(lta.angle) <= (self.wheel_max if lta.req else A.STEER_ANGLE_MAX) + ANGLE_UNIT  # idle frames: never beyond 94.9461
         self.sent.append(lta)
         self.seen.append(panda)
         self.accepted = self.accepted + 1 if req and ok else 0
         if not ok:
           CS = self.CI.CS
           ctx.update(lta=lta, units=units, panda=panda, lta_index=len(self.sent) - 1,
-                     reasons=pandas_reasons(lta, units, panda, self.panda_feel, self.rule.VM, self.rule.limits, self.eps_max),
+                     reasons=pandas_reasons(lta, units, panda, self.panda_feel, self.rule.VM, self.rule.limits, self.eps_max, self.request_max),
                      car_side=dict(wheel=round(CS.torque_sensor_angle_deg, 2), driver=CS.out.steeringTorque, eps=round(CS.out.steeringTorqueEps),
                                    v=round(CS.out.vEgoRaw, 2), lta_state=CS.eps_lta_state,
                                    eps_window=(min(self.rule.eps_samples), max(self.rule.eps_samples)),
@@ -626,14 +631,14 @@ class TestAngleSteerLockstep(unittest.TestCase):
 
   # *** random drives ***
 
-  def _random(self, feel: bool, seed: int, frames: int, lead: int = 0, force: int = PANDA_EPS_MAX) -> Drive:
+  def _random(self, feel: bool, seed: int, frames: int, lead: int = 0, force: int = PANDA_EPS_MAX, wheel: int = 95) -> Drive:
     """Mostly a car that steers (a wheel that follows, a light or no hand), with disturbances that each last a while and
     then end: a hand at any force, a wheel that turns on its own at any rate, a wheel that stops following, the motor
     torque anywhere, speed steps, openpilot off, EPS faults, and jumps no wheel makes. The rate signal is the wheel's
     own motion from one control frame to the next. d.odd_samples counts the torque samples that lasted one control
     frame and came on the frame between two STEERING_LTA frames."""
     rng = random.Random(seed)
-    d = Drive(self.safety, feel, lead=lead, force=force)
+    d = Drive(self.safety, feel, lead=lead, force=force, wheel=wheel)
     above = d.eps_max - PANDA_EPS_MAX  # the EPS torques around the limit move up with it
     d.v = rng.choice((3., 12., 25.))
     lat_active, desired, follow, spin, wheel_speed = True, 0., 1., 0., 0.
@@ -683,7 +688,10 @@ class TestAngleSteerLockstep(unittest.TestCase):
       if rng.random() < 0.003:
         d.v = max(0., min(45., d.v + rng.choice((-12., -3., -0.5, 0.5, 3., 12.))))
       if rng.random() < 0.01:
-        desired = rng.uniform(-120., 120.) if rng.random() < 0.1 else max(-50., min(50., desired + rng.uniform(-8., 8.)))
+        if wheel > 95 and rng.random() < 0.3:  # HL-FEAT(wheel-limit): a tight corner at a corner's speed
+          desired, d.v = rng.uniform(80., 200.) * rng.choice((-1, 1)), rng.uniform(1., 7.)
+        else:
+          desired = rng.uniform(-120., 120.) if rng.random() < 0.1 else max(-50., min(50., desired + rng.uniform(-8., 8.)))
       d.sensor_slip = rng.random() < 0.08
       if i % 2 == 1 and rng.random() < 0.006:
         # one torque sample that lasts this control frame only, on the frame without a STEERING_LTA: the car's sensor frame
@@ -747,6 +755,70 @@ class TestAngleSteerLockstep(unittest.TestCase):
               residuals += self.one_frame_residuals(d)
             total += len(d.sent)
     self.assertLess(residuals, total // 2000)
+
+  # HL-FEAT(wheel-limit)
+
+  def test_a_tight_corner_past_95(self):
+    for wheel in (95, 105, 135, 165):
+      for lead in (0, 1):
+        with self.subTest(wheel=wheel, lead=lead):
+          d = Drive(self.safety, False, lead=lead, wheel=wheel)
+          self.assertEqual(1657 + 175 * (wheel - 95) // 10, d.request_max)
+          top = 93. if wheel == 95 else wheel
+          d.run(60, lat_active=False, v=5., wheel=0.)
+          for sign in (1, -1):
+            for ask in (120., 150., 200.):  # into the corner, held there, and out again
+              d.run(700, desired=sign * ask)
+              self.assertTrue(d.sent[-1].req)
+              self.assertAlmostEqual(sign * min(ask, top), d.sent[-1].angle, delta=2 * ANGLE_UNIT)
+              d.run(700, desired=0.)
+              self.assertAlmostEqual(0., d.wheel, delta=0.2)
+          self.assertNothingBlocked(d)
+          # the driver takes over past 95 and turns further, then comes back slowly: no request beyond 95 on the way back
+          d.run(700, desired=150.)
+          d.run(40, desired=150., follow=0., driver=200)
+          before = len(d.sent)
+          for _ in range(100):
+            d.wheel += 1.5
+            d.run(1, desired=150., follow=0., driver=300, rate=150.)
+          while d.wheel > 80.:
+            d.wheel -= 0.5
+            d.run(1, desired=150., follow=0., driver=40, rate=-50.)
+            if d.wheel > 91.:
+              self.assertFalse(d.sent[-1].req and len(d.sent) > before + 4, d.wheel)
+          self.assertNothingBlocked(d)
+          # a wheel that goes on past the limit by itself ends the request, on frames the panda takes
+          d.run(400, desired=0., driver=0, rate=0.)
+          d.run(700, desired=200.)
+          self.assertTrue(d.sent[-1].req)
+          d.run(60, wheel=top + 3., follow=0.)
+          self.assertFalse(d.sent[-1].req)
+          self.assertNothingBlocked(d)
+
+  def test_random_drives_with_a_raised_wheel_limit(self):
+    past = total = residuals = 0
+    for wheel, force in ((105, 1500), (135, 2000), (165, 2250)):
+      for lead in (0, 1):
+        for seed in range(2):
+          with self.subTest(wheel=wheel, lead=lead, seed=seed):
+            d = self._random(False, 80 + seed, 12000, lead, force, wheel)
+            if lead == 0:
+              self.assertNothingBlocked(d)
+            else:
+              residuals += self.one_frame_residuals(d)
+            total += len(d.sent)
+            past += sum(f.req and abs(f.angle) > 95.1 for f in d.sent)
+    self.assertGreater(past, total // 100)
+    self.assertLess(residuals, total // 2000)
+
+  def test_a_raised_wheel_limit_needs_the_pandas(self):
+    # the negative control: the car side at 135, the panda at 94.9461
+    from_the_latch = build_interface(False, wheel=135).CP_SP.safetyParam
+    d = Drive(self.safety, False, panda_param_sp=from_the_latch & ~0x1840, wheel=135)
+    d.run(60, lat_active=False, v=5.)
+    d.run(500, desired=120.)
+    self.assertGreater(len(d.blocked), 3)
+    self.assertEqual(["request beyond what the EPS accepts"], d.blocked[0][3]["reasons"])
 
   def test_sent_requests_are_inside_the_pandas_bounds(self):
     # the mode's own bounds on a set request, checked on every frame the car controller sent in a random drive, from

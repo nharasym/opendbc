@@ -168,6 +168,8 @@ class CarControlSP:
     limit: int = auto_field()  # L latched at this start (1500 when the setting is not active; 0 = never published)
     left: float = auto_field()  # cap 1's left-side limit in units of 1500 (1.0 = today's limit)
     right: float = auto_field()  # cap 1's right-side limit in units of 1500
+    wheel: int = auto_field()  # HL-FEAT(wheel-limit): the wheel limit latched at this start, deg (0 on a torque-steered drive)
+    wheelEnded: bool = auto_field()  # HL-FEAT(wheel-limit): a raised wheel limit has ended for this drive, 95 again
 
   @auto_dataclass
   class Param:
@@ -239,3 +241,7 @@ class CarStateSP:
   # angle_steer.py RAISE_ENDED_*: 1 = EPS fault, 2 = the EPS went to standby from the raised force, 3 = controlsd), 0 = it did
   # not. controlsd stores the setting back to 1500 on it
   angleLimitEnded: int = auto_field()
+  # HL-FEAT(wheel-limit): the same for a raised wheel limit, with 4 = the pre-collision system reported a fault (2 is the EPS's
+  # own quit only if the panda refused no frame just before: a refused one looks the same from here). controlsd stores
+  # the setting back to 95 on it
+  angleWheelEnded: int = auto_field()

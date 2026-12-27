@@ -410,7 +410,7 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
   // openpilot/opendbc sunnypilot/car/toyota/angle_steer.py). The angle moves under the vehicle-model limits (lateral
   // acceleration and jerk, as on Tesla) instead of the speed table, and three bounds the table rules do not have hold
   // while a request is set:
-  //  - the angle is within what the EPS accepts (the table rules bound it only while NOT steering),
+  //  - the angle is within what the EPS accepts, or the wheel limit setting (the table rules bound it only while NOT steering),
   //  - the angle is within TOYOTA_SP_LTA_MAX_TRACK_ERROR of the recent measured wheel angles (their smallest and largest
   //    sample, so a little more while the wheel moves): a target far from the wheel is what makes an EPS in angle mode
   //    pull hard against the driver and snap back on release. openpilot keeps it within 6 deg,
@@ -517,8 +517,9 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
         }
 
         if (steer_control_enabled) {
-          const int max_angle = TOYOTA_SP_ANGLE_STEERING_LIMITS.max_angle;
-          if (safety_max_limit_check(lta_angle, max_angle, -max_angle)) {
+          // HL-FEAT(wheel-limit): 94.9461 deg unless this drive was started with a higher wheel limit (toyota_init). With no
+          // request, and as the last angle after a refused frame, the shared checks above keep to 94.9461 whatever it is
+          if (safety_max_limit_check(lta_angle, safety_setup.toyota_sp_angle_max, -safety_setup.toyota_sp_angle_max)) {
             tx = false;
           }
 
@@ -711,7 +712,13 @@ static safety_config toyota_init(uint16_t param) {
   const int TOYOTA_TORQUE_CAP_STEP = 50;
   // HL-FEAT(angle-limit): comma's EPS torque limit for angle-steered cars, and the highest code of the angle force limit
   const int TOYOTA_LTA_MAX_MEAS_TORQUE = 1500;
-  const uint16_t TOYOTA_PARAM_SP_ANGLE_LIMIT_CODE_MAX = 15U;
+  const uint16_t TOYOTA_PARAM_SP_ANGLE_LIMIT_MASK = 0x0780U;  // the code: the lower four of the torque limit's six bits
+  // HL-FEAT(wheel-limit): the wheel limit's code, 0-7, in three bits that mean nothing on a car steered by angle: the dash
+  // speed's (code bit 0) and the upper two of the torque limit's six (code bits 1-2)
+  const uint16_t TOYOTA_PARAM_SP_WHEEL_LIMIT_LOW = 0x40U;
+  const uint16_t TOYOTA_PARAM_SP_WHEEL_LIMIT_HIGH_SHIFT = 11U;
+  const int TOYOTA_WHEEL_LIMIT_BASE = 1657;  // 94.9461 deg
+  const int TOYOTA_WHEEL_LIMIT_STEP = 175;   // 10 deg (174.5)
 
 #ifdef ALLOW_DEBUG
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
@@ -787,12 +794,22 @@ static safety_config toyota_init(uint16_t param) {
 
   // HL-FEAT(angle-limit): the EPS torque beyond which an angle-steered car may not ask for force. comma's 1500 on every car;
   // the Highlander steered by the Angle Steering switch may be started with a higher one, 1500 + 50 * code for codes 1-15
-  // (1550-2250), and only under comma's hand rule, where a firm push winds the force down whatever the limit is. Every other
-  // code is 1500. This must decode exactly like latched_angle_limit in opendbc/sunnypilot/car/toyota/angle_limit.py. Set on
-  // every init and fixed until the next one, like the torque limit
+  // (1550-2250), and only under comma's hand rule, where a firm push winds the force down whatever the limit is. This must
+  // decode exactly like latched_angle_limit in opendbc/sunnypilot/car/toyota/angle_limit.py. Set on every init and fixed until
+  // the next one, like the torque limit
   safety_setup.toyota_lta_max_meas_torque = TOYOTA_LTA_MAX_MEAS_TORQUE;
-  if (safety_setup.toyota_sp_angle_steering && !safety_setup.toyota_sp_angle_torque_feel && (torque_cap_code <= TOYOTA_PARAM_SP_ANGLE_LIMIT_CODE_MAX)) {
-    safety_setup.toyota_lta_max_meas_torque += TOYOTA_TORQUE_CAP_STEP * (int)torque_cap_code;
+  // HL-FEAT(wheel-limit): and the largest wheel angle a set request may carry: 94.9461 deg, or 95 + 10 * code deg for codes 1-7
+  // (105-165) under the same two conditions. This must decode exactly like latched_wheel_limit in
+  // opendbc/sunnypilot/car/toyota/wheel_limit.py
+  safety_setup.toyota_sp_angle_max = TOYOTA_WHEEL_LIMIT_BASE;
+  if (safety_setup.toyota_sp_angle_steering && !safety_setup.toyota_sp_angle_torque_feel) {
+    const uint16_t param_sp = safety_setup.current_safety_param_sp;
+    const uint16_t force_code = (param_sp & TOYOTA_PARAM_SP_ANGLE_LIMIT_MASK) >> TOYOTA_PARAM_SP_TORQUE_CAP_SHIFT;
+    safety_setup.toyota_lta_max_meas_torque += TOYOTA_TORQUE_CAP_STEP * (int)force_code;
+
+    const uint16_t wheel_code_high = (param_sp >> TOYOTA_PARAM_SP_WHEEL_LIMIT_HIGH_SHIFT) & 3U;
+    const int wheel_code = (2 * (int)wheel_code_high) + (GET_FLAG(param_sp, TOYOTA_PARAM_SP_WHEEL_LIMIT_LOW) ? 1 : 0);
+    safety_setup.toyota_sp_angle_max += TOYOTA_WHEEL_LIMIT_STEP * wheel_code;
   }
 
   safety_config ret;

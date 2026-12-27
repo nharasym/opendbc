@@ -25,6 +25,7 @@ from opendbc.sunnypilot.car.toyota.low_set_speed import DASH_SEND_EVERY, SM_ADDR
 from opendbc.sunnypilot.car.toyota.torque_cap import (TORQUE_CAP_BASE, TORQUE_CAP_ENDED_STATES, OpposingEase,  # HL-FEAT(torque-cap)
                                                       torque_cap_from_safety_param)
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, TSS2_SMOOTH_KI
+from opendbc.sunnypilot.car.toyota.wheel_limit import latched_wheel_limit  # HL-FEAT(wheel-limit)
 
 # HL-FEAT(stock-hud-lat-off): gears in which LTA could actually engage. Park/Reverse/Neutral
 # (and unknown) are not drivable, so the cluster shows LKA OFF there even if the button is on.
@@ -116,7 +117,8 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     # every other car and with the switch off, where nothing below runs
     self.angle_steer = None
     if angle_steer_latched(self.CP_SP):
-      self.angle_steer = AngleSteer(self.CP, torque_feel_latched(self.CP_SP), latched_angle_limit(self.CP_SP))  # HL-FEAT(angle-limit)
+      self.angle_steer = AngleSteer(self.CP, torque_feel_latched(self.CP_SP), latched_angle_limit(self.CP_SP),  # HL-FEAT(angle-limit)
+                                    latched_wheel_limit(self.CP_SP))  # HL-FEAT(wheel-limit)
     self.angle_steer_out = AngleSteerOut(0., False, 0)
     self.alert_active = False
     # HL-FIX(hud-alert-debounce): debounced steerRequired for the cluster's LDA_ALERT
@@ -321,13 +323,16 @@ class CarController(CarControllerBase, GasInterceptorCarController):
           # HL-FEAT(angle-limit): controlsd has ended a raised force limit (it also stores the setting back to 1500)
           if CC_SP.torqueCap.state in TORQUE_CAP_ENDED_STATES:
             self.angle_steer.end_raise(RAISE_ENDED_CONTROLSD)
+          if CC_SP.torqueCap.wheelEnded:  # HL-FEAT(wheel-limit): the same for a raised wheel limit (the setting is back at 95)
+            self.angle_steer.end_wheel_raise(RAISE_ENDED_CONTROLSD)
           # HL-FEAT(angle-steer): this mode's own rules for the angle, the request and the wind-down (angle_steer.py)
           self.angle_steer_out = self.angle_steer.update(lat_active, apply_angle, CS.torque_sensor_angle_deg,
                                                          CS.out.steeringRateDeg, CS.out.vEgoRaw, CS.out.steeringTorque,
                                                          CS.out.steeringTorqueEps, CS.out.steerFaultTemporary,
-                                                         CS.eps_lta_state)
+                                                         CS.eps_lta_state, CS.pcs_faulted, CS.out.steerFaultPermanent)
           self.last_angle = self.angle_steer_out.angle
           CS.angle_limit_ended = self.angle_steer.raise_ended  # HL-FEAT(angle-limit): for controlsd, through carStateSP
+          CS.angle_wheel_ended = self.angle_steer.wheel_raise_ended  # HL-FEAT(wheel-limit)
         else:
           # Angular rate limit based on speed
           self.last_angle = apply_std_steer_angle_limits(apply_angle, self.last_angle, CS.out.vEgoRaw,

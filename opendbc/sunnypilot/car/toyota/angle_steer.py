@@ -17,7 +17,8 @@ car controller against the panda's code, also with the panda a sample ahead. Wha
 The request is off, and the angle sent is the measured wheel angle, whenever
   - openpilot is not steering, or the driver pushes 500 or more (and for 0.3 s after),
   - openpilot has only just started steering (two frames: see ENGAGE_IDLE_FRAMES),
-  - the wheel is outside what the EPS accepts (beyond 94.9 deg, until it is back inside 90),
+  - the wheel is outside what the EPS accepts (beyond 94.9 deg, until it is back inside 90; HL-FEAT(wheel-limit): a running
+    request may go on beyond that up to a raised wheel limit, see "The wheel limit"),
   - the wheel turns fast (75 deg/s or more on consecutive frames), for 0.5 s: the EPS faults when it is asked to steer
     while the wheel turns faster than 100 deg/s, and openpilot's own commands never move faster than 50,
   - the angle cannot meet the tracking bound and the vehicle-model limits together, for 0.5 s,
@@ -27,6 +28,15 @@ The request is off, and the angle sent is the measured wheel angle, whenever
 While the request is on, the target is openpilot's angle plus the spring shift, kept inside the tracking window around
 the measured wheel angle and moved under the vehicle-model limits (lateral acceleration, jerk, 50 deg/s), and never
 beyond 93 deg, a little inside what the EPS accepts so that a wheel that reaches the target is still inside.
+
+The wheel limit (HL-FEAT(wheel-limit), wheel_limit.py). 95 unless the ToyotaAngleSteeringWheel setting raised it for the drive.
+Raised, a request that is running may ask for angles up to it. Every other rule stays, the lateral acceleration limit among them,
+which alone keeps such angles to low speeds. Three things keep the untested range to what the setting asks for:
+  - a request still begins only where it does at 95: never with the wheel beyond 94.9, and after one that ended beyond it, or a
+    wheel that was turned beyond it, not until the wheel is back inside 90,
+  - with the request off the angle sent is never beyond 94.9: a wheel turned by hand sends what it always did,
+  - the raise ends for the drive (95 again, and the request with it) when, with or shortly after a request beyond 94.9, the EPS
+    faults, the EPS quits to standby, or the pre-collision system reports a fault, which is what comma saw.
 
 The spring (both hand rules): driver torque beyond a deadzone shifts the target the way the hand pushes, in proportion,
 scaled with speed so a given hand force means about the same sideways pull at any speed. The EPS follows the target, so
@@ -205,7 +215,13 @@ RAISE_NOT_ENDED = 0
 RAISE_ENDED_FAULT = 1       # an EPS fault while steering
 RAISE_ENDED_STANDBY = 2     # the EPS went to standby from a force above comma's ceiling, with the request set
 RAISE_ENDED_CONTROLSD = 3   # controlsd says so
+RAISE_ENDED_PCS = 4         # HL-FEAT(wheel-limit): the pre-collision system reported a fault (carStateSP.angleWheelEnded only)
 FORCE_RECENT_FRAMES = int(1.0 / DT_LTA)   # a standby this soon after a force above comma's ceiling is the raise's
+# HL-FEAT(wheel-limit): what goes wrong this soon after a request beyond 94.9 deg is the raised wheel limit's. The pre-collision
+# system's state comes once a second, and how long it takes to give up is not known
+WHEEL_RECENT_FRAMES = int(5.0 / DT_LTA)
+WHEEL_OVERSHOOT = 2.0                     # deg the wheel may be beyond a raised limit before the request goes off
+WHEEL_QUIT_FRAMES = 2                     # standby frames in a row that make a release beyond 94.9 deg the EPS's own quit (see update)
 
 # fallback rule
 HAND_RECENT_FRAMES = int(1.0 / DT_LTA)    # a fault this soon after a pressed hand latches the fallback
@@ -354,7 +370,7 @@ class AngleSteerOut(NamedTuple):
 class AngleSteer:
   """One instance per drive, in the car controller. update() once per STEERING_LTA frame."""
 
-  def __init__(self, CP, torque_feel: bool, max_meas_torque: int = LTA_MAX_MEAS_TORQUE):
+  def __init__(self, CP, torque_feel: bool, max_meas_torque: int = LTA_MAX_MEAS_TORQUE, wheel_limit: float = STEER_ANGLE_MAX):
     self.VM = VehicleModel(CP)
     self.limits = _Limits(ANGLE_LIMITS_VM)
     self.torque_feel = torque_feel
@@ -362,6 +378,15 @@ class AngleSteer:
     self.raise_ended = RAISE_NOT_ENDED
     self.raised_force_frames = 0  # frames left in which a standby counts as coming from a force above comma's ceiling
     self.quit_frames = 0          # frames in a row with the EPS in standby after it was steering in this run of the request
+    # HL-FEAT(wheel-limit): how far a running request may go: the most it asks for, the most a frame may carry, and the wheel
+    # angle that ends it. Latched at car start (wheel_limit.py)
+    self.wheel_raised = wheel_limit > STEER_ANGLE_MAX + 0.1
+    self.target_max = wheel_limit if self.wheel_raised else TARGET_ANGLE_MAX
+    self.angle_max = wheel_limit if self.wheel_raised else STEER_ANGLE_MAX
+    self.window_out = wheel_limit + WHEEL_OVERSHOOT if self.wheel_raised else WINDOW_OUT
+    self.wheel_raise_ended = RAISE_NOT_ENDED
+    self.wheel_recent_frames = 0  # frames left in which a fault counts as coming from a request beyond 94.9 deg
+    self.wheel_fault_prev = self.pcs_fault_prev = False
 
     self.last_angle = 0.
     self.request = False
@@ -400,6 +425,29 @@ class AngleSteer:
       carlog.error(f"angle steer: force limit {self.max_meas_torque} back to {LTA_MAX_MEAS_TORQUE} for the rest of the drive, reason {why}")
       self.max_meas_torque = LTA_MAX_MEAS_TORQUE
       self.raise_ended = why
+
+  def end_wheel_raise(self, why: int) -> None:
+    """HL-FEAT(wheel-limit): 95 deg for the rest of the drive. A request with the wheel beyond that ends with it: update()
+    judges the window right after."""
+    if self.wheel_raised:
+      carlog.error(f"angle steer: wheel limit {self.angle_max:.0f} back to 95 for the rest of the drive, reason {why}, last angle {self.last_angle:.1f}")
+      self.wheel_raised = False
+      self.target_max, self.angle_max, self.window_out = TARGET_ANGLE_MAX, STEER_ANGLE_MAX, WINDOW_OUT
+      self.wheel_raise_ended = why
+
+  def _update_wheel_raise(self, measured_angle: float, steer_fault: bool, pcs_fault: bool) -> None:
+    """HL-FEAT(wheel-limit): ends a raised wheel limit on a fault that begins with, or within WHEEL_RECENT_FRAMES of, a request
+    beyond 94.9 deg. The quiet quit is _update_watchdog's."""
+    if self.wheel_raised and self.request and max(abs(self.last_angle), abs(measured_angle)) > STEER_ANGLE_MAX:
+      self.wheel_recent_frames = WHEEL_RECENT_FRAMES
+    else:
+      self.wheel_recent_frames = max(self.wheel_recent_frames - 1, 0)
+    if self.wheel_recent_frames > 0:
+      if steer_fault and not self.wheel_fault_prev:
+        self.end_wheel_raise(RAISE_ENDED_FAULT)
+      elif pcs_fault and not self.pcs_fault_prev:
+        self.end_wheel_raise(RAISE_ENDED_PCS)
+    self.wheel_fault_prev, self.pcs_fault_prev = steer_fault, pcs_fault
 
   def _update_fallback(self, pressed: bool, steer_fault: bool) -> None:
     """Latches the fallback on an EPS fault that begins within a second of both a set request and a pressed hand, unless
@@ -447,6 +495,8 @@ class AngleSteer:
     # again and again, half a second without steering each time: the raise ends. Counted whether or not the force is wound down
     # (a hand that goes firm at that moment winds it down). In the first drives' 62 minutes it never read standby after active
     self.quit_frames = self.quit_frames + 1 if self.was_active and eps_state == EPS_LTA_STANDBY else 0
+    if self.quit_frames >= WATCHDOG_FRAMES and self.wheel_recent_frames > 0:
+      self.end_wheel_raise(RAISE_ENDED_STANDBY)  # HL-FEAT(wheel-limit): the same question for a request beyond 94.9 deg
     if self.quit_frames >= WATCHDOG_FRAMES and self.raised_force_frames > 0:
       self.end_raise(RAISE_ENDED_STANDBY)
     if not self.full_force:
@@ -484,9 +534,11 @@ class AngleSteer:
     self.observed += 1
 
   def update(self, lat_active: bool, desired_angle: float, measured_angle: float, steer_rate: float, v_ego_raw: float,
-             driver_torque: float, eps_torque: float, steer_fault: bool, eps_state: int | None = None) -> AngleSteerOut:
+             driver_torque: float, eps_torque: float, steer_fault: bool, eps_state: int | None = None,
+             pcs_fault: bool = False, permanent_fault: bool = False) -> AngleSteerOut:
     """lat_active: openpilot steers and the driver pushes less than 500. desired_angle: openpilot's angle in the EPS
-    frame. steer_fault: carState.steerFaultTemporary. eps_state: EPS_STATUS.LTA_STATE (None: no watchdog)."""
+    frame. steer_fault: carState.steerFaultTemporary. eps_state: EPS_STATUS.LTA_STATE (None: no watchdog). pcs_fault: the
+    pre-collision system reports a fault (PCS_HUD.PCS_INDICATOR 2). permanent_fault: carState.steerFaultPermanent."""
     # this frame's two torques, and once more for each control frame the car controller did not show us (a caller that
     # only ever calls update, like a test, still gets windows of the right length)
     for _ in range(max(OBSERVATIONS - self.observed, 1)):
@@ -509,12 +561,13 @@ class AngleSteer:
     self.raised_force_frames = max(self.raised_force_frames - 1, 0)
     if self.request and recent_over(self.eps_samples, LTA_MAX_MEAS_TORQUE, 1):
       self.raised_force_frames = FORCE_RECENT_FRAMES
+    self._update_wheel_raise(measured_angle, steer_fault or permanent_fault, pcs_fault)  # HL-FEAT(wheel-limit)
     self._update_watchdog(eps_state)
     if not numbers_ok:
       self.release_frames = RELEASE_FRAMES
 
-    # the wheel inside what the EPS accepts
-    if abs(measured_angle) > WINDOW_OUT:
+    # the wheel inside what the EPS accepts. HL-FEAT(wheel-limit): beyond 94.9 deg only a request that is already running
+    if abs(measured_angle) > (self.window_out if self.request else WINDOW_OUT):
       self.outside = True
     elif abs(measured_angle) < WINDOW_IN:
       self.outside = False
@@ -551,8 +604,8 @@ class AngleSteer:
     # the vehicle-model limits at this speed: the most the angle may be (lateral acceleration) and may move in a frame
     # (lateral jerk, and never faster than MAX_ANGLE_RATE). The panda's are the same with a little more room
     v = max(v_ego_raw, 1.)
-    max_angle = min(get_max_angle_vm(v, self.VM, self.limits), TARGET_ANGLE_MAX)
-    max_angle_hard = min(get_max_angle_vm(max(v - SPEED_TOLERANCE, 1.), self.VM, self.limits), STEER_ANGLE_MAX)
+    max_angle = min(get_max_angle_vm(v, self.VM, self.limits), self.target_max)
+    max_angle_hard = min(get_max_angle_vm(max(v - SPEED_TOLERANCE, 1.), self.VM, self.limits), self.angle_max)
     max_delta = min(get_max_angle_delta_vm(v, self.VM, self.limits), MAX_ANGLE_RATE)
     self.driver_recent.append(driver)
     window = track_error_max(max(self.driver_recent))
@@ -591,6 +644,11 @@ class AngleSteer:
     if not request:
       # with the request off the angle is the wheel's own, within what the EPS accepts
       angle = float(np.clip(measured_angle, -STEER_ANGLE_MAX, STEER_ANGLE_MAX))
+
+    # HL-FEAT(wheel-limit): an EPS that quits lets the wheel spring back, and a fast wheel ends the request before the watchdog has
+    # its 200 ms: standby that was there while the request still was is the EPS's quit all the same (review of r116, finding 1)
+    if self.request and not request and self.quit_frames >= WHEEL_QUIT_FRAMES and self.wheel_recent_frames > 0:
+      self.end_wheel_raise(RAISE_ENDED_STANDBY)
 
     self.full_force = request and not wound_down and not eps_over(self.eps_samples, self.max_meas_torque)
     self.last_angle = angle

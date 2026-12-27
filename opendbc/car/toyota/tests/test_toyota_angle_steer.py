@@ -220,12 +220,13 @@ class TestLatch(unittest.TestCase):
     CarInterface, CP, CP_SP = build(settings=both)
     CC = CarInterface(CP, CP_SP).CC
     self.assertEqual((2100, None), (CC.torque_cap, CC.angle_steer))
-    # every code the bits can hold, on an angle drive: 1..15, anything else is 1500
+    # every code the bits can hold, on an angle drive: the lower four of the six are this limit's. HL-FEAT(wheel-limit), changed on
+    # purpose: the upper two are the wheel limit's there (codes 16-63 used to mean 1500; the latch never wrote one)
     _, CP, CP_SP = build(settings=ON)
     plain = CP_SP.safetyParam
     for code in range(64):
       CP_SP.safetyParam = plain | code << 7
-      self.assertEqual(1500 + 50 * code if code <= 15 else 1500, angle_limit.latched_angle_limit(CP_SP), code)
+      self.assertEqual(1500 + 50 * (code & 15), angle_limit.latched_angle_limit(CP_SP), code)
     # and with Torque-Like Feel latched no code raises it, even one the latch would never have put there (the panda holds the same)
     _, CP, CP_SP = build(settings=FEEL)
     plain = CP_SP.safetyParam
